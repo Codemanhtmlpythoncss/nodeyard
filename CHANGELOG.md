@@ -13,6 +13,7 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Added
 
+- **Compressed requests.** `/api/v1` takes gzip `POST` bodies from clients that use the server API key (`Content-Encoding: gzip` or `Content-Type: application/gzip`), so small clients on mobile data (like the ESP32 terminal) send less. Unpacking stops at the route's normal size limit, and sign-in and browser-session requests are never unpacked.
 - **Public ports in Settings.** Dashboard > Settings > Public access has Model API and Dashboard port pickers (443, 8443, 10000), and `sudo nodeyard public port --api 443 --dashboard 8443` does the same from the shell. Whatever is public moves to the new port at once. Saving 443 from the tailnet https:// page warns first and then opens the page at its new :9443 address.
 - **Load progress in `/api/v1/status`.** While a split model loads, `model.load` gives its phase and percent, so small clients (like the ESP32 terminal) can show a bar.
 - **Public access: pick the ports.** `sudo nodeyard config set public.api-port 443` (model API + control API) and `public.dashboard-port` choose any of Funnel's ports, 443, 8443 or 10000 (defaults 10000 and 8443). 443 gets through most school and work firewalls that block the others:
@@ -119,6 +120,7 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Fixed
 
+- **The API key only counts for the request that carries it.** On a kept-open connection, a request with the key let later browser-session requests on that connection skip the cross-site check. A request that's refused for its size now also closes the connection, so its unread body can't be taken as the next request.
 - **Music: a glitch, then the pitch sliding up and back down.** The player sent every song through the browser's Web Audio graph (for the equalizer and the bars). In Zen/Firefox and in the Nodeyard AI app (Safari's engine), that puts a second clock between the decoder and the speakers, and each stall or bit of clock drift was smoothed over by resampling, which you hear as a glitch and a pitch bend:
   - on **EQ: Flat** (the default) the browser now plays the music itself, untouched;
   - the bars listen to a copy of the sound where the browser can make one without touching playback (Chrome, Edge, Brave). In Zen/Firefox and the Nodeyard AI app they move only while an EQ preset is on;
