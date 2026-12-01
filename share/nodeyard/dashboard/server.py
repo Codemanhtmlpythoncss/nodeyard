@@ -38,7 +38,7 @@ import auth as authmod  # noqa: E402
 import tsserve  # noqa: E402
 import kube  # noqa: E402
 from analysis import alerts, sample, totals  # noqa: E402
-from httpcache import COMPRESSIBLE, GZIP_MIN, STATIC, gzip_bytes  # noqa: E402
+from httpcache import COMPRESSIBLE, GZIP_MIN, STATIC, gunzip_bytes, gzip_bytes  # noqa: E402
 
 HISTORY_POINTS = 720  # an hour at the default 5 s
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -242,6 +242,7 @@ class Handler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
     sys_version = ""   # (don't announce the Python version to every client)
     protocol_version = "HTTP/1.1"
+    v1_bearer = False  # this request carried the server's API key (set by the /api/v1 gate, for one request)
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
@@ -382,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _gate(self, public=False):
         """True if the request may go on; otherwise the answer has been sent."""
+        self.v1_bearer = False   # one kept-open connection (a proxy's) can carry many people's requests
         v1 = getattr(self.ctx, "v1_gate", None)
         if v1 is not None and self.path.startswith("/api/v1/"):
             return v1(self)    # the control API: the server API key (or a signed-in session)
@@ -398,15 +400,33 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/login")
         return False
 
-    def _body(self, limit=MAX_BODY):
+    def _body(self, limit=MAX_BODY, gzipped=False):
+        """The request's JSON object, or None (answer sent). gzipped: also take a gzip body (Content-Encoding: gzip,
+        or Content-Type: application/gzip from small modems that can't add headers). Only for API-key requests."""
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             n = -1
         if n < 0 or n > limit:
+            self.close_connection = True   # the body is still unread: it must not become the next request
             self._json({"ok": False, "error": "Request too large."}, 413)
             return None
         raw = self.rfile.read(n) if n else b""
+        if gzipped:
+            enc = self.headers.get("Content-Encoding", "").strip().lower()
+            ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+            if enc not in ("", "identity", "gzip"):
+                self._json({"ok": False, "error": "Send the body as plain JSON or gzip."}, 415, {"Accept-Encoding": "gzip"})
+                return None
+            if enc == "gzip" or ctype == "application/gzip":
+                try:
+                    raw = gunzip_bytes(raw, limit)
+                except OverflowError:
+                    self._json({"ok": False, "error": "Request too large."}, 413)
+                    return None
+                except ValueError:   # not the "Not valid JSON." text: a client can tell the two apart
+                    self._json({"ok": False, "error": "Bad compressed data."}, 400)
+                    return None
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
         except (ValueError, UnicodeDecodeError):
@@ -631,10 +651,10 @@ class Handler(BaseHTTPRequestHandler):
         if fn is None:
             self._drain_body()   # answer without reading the body -> drain it, or the next keep-alive request is corrupted
             return self._json({"ok": False, "error": "Nothing here accepts that kind of request."}, 405, {"Allow": "GET, HEAD"})
-        if not (getattr(self, "v1_bearer", False) or self._csrf_ok()):   # (a key in the header can't be forged by another site)
+        if not (self.v1_bearer or self._csrf_ok()):   # (a key in the header can't be forged by another site)
             self._drain_body()
             return
-        body = self._body(srv.post_limits.get(path, MAX_BODY))
+        body = self._body(srv.post_limits.get(path, MAX_BODY), gzipped=self.v1_bearer)
         if body is None:
             return
         try:

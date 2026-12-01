@@ -25,6 +25,21 @@ def gzip_bytes(body, level=6):
     return z.compress(body) + z.flush()
 
 
+def gunzip_bytes(raw, limit):
+    """Unpack one gzip file, never making more than limit bytes (a tiny one can unpack to gigabytes).
+    OverflowError when it would be bigger, ValueError when it is damaged, cut short or has extra bytes."""
+    z = zlib.decompressobj(31)
+    try:
+        out = z.decompress(raw, limit + 1)
+    except zlib.error as e:
+        raise ValueError("bad gzip data") from e
+    if len(out) > limit:
+        raise OverflowError("too big once unpacked")
+    if not z.eof or z.unused_data:
+        raise ValueError("gzip data is cut short or has extra bytes")
+    return out
+
+
 class StaticCache:
     def __init__(self):
         self.lock = threading.Lock()
