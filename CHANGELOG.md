@@ -120,6 +120,9 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Fixed
 
+- **Request bodies the dashboard answers without reading.** Refused or unneeded request bodies (for example no API key, sign-in refused, or signing out) could be left on a kept-open connection, so the next request on it failed or was misread. Behind a proxy such as Tailscale that connection may be shared, so please update. The dashboard now skips what's left of a body, or closes the connection, before it reads another request.
+  - bodies sent in chunks (`Transfer-Encoding`) were never read properly and now get 411, and an unclear `Content-Length` gets 400; both close the connection.
+
 - **The API key only counts for the request that carries it.** On a kept-open connection, a request with the key let later browser-session requests on that connection skip the cross-site check. A request that's refused for its size now also closes the connection, so its unread body can't be taken as the next request.
 - **Music: a glitch, then the pitch sliding up and back down.** The player sent every song through the browser's Web Audio graph (for the equalizer and the bars). In Zen/Firefox and in the Nodeyard AI app (Safari's engine), that puts a second clock between the decoder and the speakers, and each stall or bit of clock drift was smoothed over by resampling, which you hear as a glitch and a pitch bend:
   - on **EQ: Flat** (the default) the browser now plays the music itself, untouched;

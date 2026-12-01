@@ -17,13 +17,9 @@ class _Handler(server.Handler):
         self.path = path
         self.server = SimpleNamespace(ctx=SimpleNamespace(auth=object() if auth else None))
         self.sent = None
-        self.drained = False
 
     def _json(self, obj, code=200, extra=None):
         self.sent = (obj, code)
-
-    def _drain_body(self):
-        self.drained = True
 
 
 class PublicControlApiTests(unittest.TestCase):
@@ -46,7 +42,6 @@ class PublicControlApiTests(unittest.TestCase):
             h = _Handler(path)
             self.assertTrue(h._public_api(method), path)
             self.assertEqual(h.path, want)
-            self.assertFalse(h.drained)
 
     def test_proxy_that_keeps_its_mount_point(self):
         h = _Handler("/public-api/v1/api/v1/models")
@@ -63,7 +58,6 @@ class PublicControlApiTests(unittest.TestCase):
             h = _Handler(path)
             self.assertFalse(h._public_api(method), path)
             self.assertEqual(h.sent[1], 404, path)
-            self.assertEqual(h.drained, method == "POST")
 
     def test_password_less_dashboard_refuses_the_internet(self):
         h = _Handler("/public-api/v1/models", auth=False)
