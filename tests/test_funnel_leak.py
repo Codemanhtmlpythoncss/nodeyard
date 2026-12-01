@@ -22,9 +22,6 @@ class _H(server.Handler):
     def _json(self, obj, code=200, extra=None):
         self.sent = code
 
-    def _drain_body(self):
-        pass
-
 
 class FunnelLeakTests(unittest.TestCase):
     def run_case(self, peer, headers):

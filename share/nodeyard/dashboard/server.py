@@ -44,6 +44,7 @@ HISTORY_POINTS = 720  # an hour at the default 5 s
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 MAX_BODY = 1024 * 1024
+SKIP_SECONDS = 5   # how long to wait for the rest of a body nobody read before closing the connection
 MAX_STREAMS = 24
 STARTED = time.time()
 # <script src>/<link href> in the two HTML pages, rewritten to file.js?v=CONTENT-HASH: browsers then keep them for a
@@ -243,10 +244,55 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""   # (don't announce the Python version to every client)
     protocol_version = "HTTP/1.1"
     v1_bearer = False  # this request carried the server's API key (set by the /api/v1 gate, for one request)
+    unread = 0         # bytes of this request's body still waiting in the socket
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # -- one request at a time -----------------------------------------------
+    # A proxy (Tailscale Serve or Funnel) can send different people's requests down one kept-open connection.
+    # Body bytes left behind by an answer would be read as the start of the next one, so an attacker could
+    # hide a request in a body. Every answer goes through here, so none of them has to remember to clean up.
+
+    def parse_request(self):
+        self.unread = 0
+        if not super().parse_request():
+            return False
+        sizes = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None:
+            problem = ("Send the body with a Content-Length, not in chunks.", 411)
+        elif len(sizes) > 1 or (sizes and not re.fullmatch("[0-9]{1,18}", sizes[0].strip(" \t"))):
+            problem = ("Bad Content-Length.", 400)
+        else:
+            self.unread = int(sizes[0]) if sizes else 0
+            return True
+        self._json({"ok": False, "error": problem[0]}, problem[1], {"Connection": "close"})   # (where the body ends isn't known)
+        return False
+
+    def handle_one_request(self):
+        super().handle_one_request()
+        if self.unread and not self.close_connection:
+            self._skip_unread()
+
+    def _skip_unread(self):
+        """Throw away a body that was answered without being read. Too big, too slow or cut short: close instead."""
+        if self.unread > MAX_BODY:
+            self.close_connection = True
+            return
+        before = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(SKIP_SECONDS)
+            while self.unread:
+                chunk = self.rfile.read(min(self.unread, 65536))
+                if not chunk:
+                    break
+                self.unread -= len(chunk)
+            self.connection.settimeout(before)
+        except OSError:
+            pass
+        if self.unread:
+            self.close_connection = True
 
     # -- plumbing ------------------------------------------------------------
 
@@ -374,8 +420,6 @@ class Handler(BaseHTTPRequestHandler):
         elif path not in PUBLIC_API.get(method, ()):
             refuse = ("Not available from the public API.", 404)
         if refuse:
-            if method == "POST":
-                self._drain_body()   # keep a keep-alive connection usable
             self._json({"ok": False, "error": refuse[0]}, refuse[1])
             return False
         self.path = path + ("?" + u.query if u.query else "")
@@ -403,15 +447,11 @@ class Handler(BaseHTTPRequestHandler):
     def _body(self, limit=MAX_BODY, gzipped=False):
         """The request's JSON object, or None (answer sent). gzipped: also take a gzip body (Content-Encoding: gzip,
         or Content-Type: application/gzip from small modems that can't add headers). Only for API-key requests."""
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            n = -1
-        if n < 0 or n > limit:
-            self.close_connection = True   # the body is still unread: it must not become the next request
-            self._json({"ok": False, "error": "Request too large."}, 413)
+        if self.unread > limit:
+            self._json({"ok": False, "error": "Request too large."}, 413, {"Connection": "close"})
             return None
-        raw = self.rfile.read(n) if n else b""
+        raw = self.rfile.read(self.unread) if self.unread else b""
+        self.unread -= len(raw)
         if gzipped:
             enc = self.headers.get("Content-Encoding", "").strip().lower()
             ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
@@ -469,8 +509,6 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if peer in ("127.0.0.1", "::1"):
             return False   # the public dashboard / control API: their own checks apply
-        if self.command == "POST":
-            self._drain_body()
         self._json({"ok": False, "error": "Not found."}, 404)
         return True
 
@@ -649,10 +687,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True}, extra={"Set-Cookie": clear})
         fn = srv.post_routes.get(path)
         if fn is None:
-            self._drain_body()   # answer without reading the body -> drain it, or the next keep-alive request is corrupted
             return self._json({"ok": False, "error": "Nothing here accepts that kind of request."}, 405, {"Allow": "GET, HEAD"})
         if not (self.v1_bearer or self._csrf_ok()):   # (a key in the header can't be forged by another site)
-            self._drain_body()
             return
         body = self._body(srv.post_limits.get(path, MAX_BODY), gzipped=self.v1_bearer)
         if body is None:
@@ -663,29 +699,6 @@ class Handler(BaseHTTPRequestHandler):
             return None
         except Exception as e:
             return self._json({"ok": False, "error": str(e)}, 500)
-
-    def _drain_body(self):
-        """Read and discard a POST body we're about to answer without consuming (405, CSRF reject), so its
-        bytes don't stay in the socket and get read as the start of the next keep-alive request."""
-        try:
-            n = int(self.headers.get("Content-Length", "0") or "0")
-        except ValueError:
-            self.close_connection = True
-            return
-        if n <= 0:
-            return
-        if n > MAX_BODY:          # don't read an unbounded body: just close the connection
-            self.close_connection = True
-            return
-        try:
-            remaining = n
-            while remaining > 0:
-                chunk = self.rfile.read(min(remaining, 65536))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-        except OSError:
-            self.close_connection = True
 
     def _login(self):
         srv = self.ctx
