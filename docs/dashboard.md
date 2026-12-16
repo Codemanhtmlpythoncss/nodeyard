@@ -361,6 +361,15 @@ for the tailnet (login.tailscale.com/admin/dns) and the dashboard listening on i
 (`dashboard start --listen auto`). Speech recognition is the browser's: Chrome sends the audio to Google; Safari can
 do it on the computer. The Nodeyard AI Mac app has voice chat too and needs neither.
 
+**Safari answers `{"ok":false,"error":"Not found."}` where other browsers open the page.** That comes from the
+dashboard turning away a visitor who reached the tailnet address from the internet, and it means Safari is not using
+your tailnet for that request even while Tailscale is connected. With public access on, Tailscale Funnel covers the
+whole https port, and `NAME.ts.net` resolves in public DNS to Tailscale's ingress, so anything that looks the name up
+outside your tailnet arrives as a stranger. iCloud Private Relay does exactly that: it carries Safari's browsing, DNS
+included, out through Apple. Turn off **Limit IP Address Tracking** for that network (System Settings > Wi-Fi > the
+info button), or open the plain address instead, `http://NAME.ts.net:9092`, which Private Relay leaves alone because it
+only handles ports 80 and 443.
+
 ## AI galaxy (the 3D screens)
 
 Sidebar › **AI galaxy** opens `/g3/`, a copy of
