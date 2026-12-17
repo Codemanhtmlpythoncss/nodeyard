@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -333,7 +334,21 @@ final class ManagementState: ObservableObject {
     /// Starts a dashboard action (the same allow-list the website uses) and follows it.
     func run(_ action: String, params: [String: Any] = [:], title: String, then: (@MainActor (TrackedJob) -> Void)? = nil) async {
         do {
-            let id = try await client.run(action, params: params)
+            let id: String
+            do {
+                id = try await client.run(action, params: params)
+            } catch ManagementError.http(409, let message) where message.contains("answering another chat") {
+                // Another chat (e.g. Hermes) is mid-answer on this model: ask before cutting it off.
+                let alert = NSAlert()
+                alert.messageText = "The model is answering another chat"
+                alert.informativeText = "Switch anyway? That answer will be cut off."
+                alert.addButton(withTitle: "Switch anyway")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                var forced = params
+                forced["force"] = true
+                id = try await client.run(action, params: forced)
+            }
             jobs.insert(TrackedJob(id: id, title: title), at: 0)
             if jobs.count > 30 { jobs.removeLast(jobs.count - 30) }
             shownJobID = id

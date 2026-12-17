@@ -1455,6 +1455,17 @@ class Live:
 
 # --------------------------------------------------------------------------- the pages' routes
 
+
+CUTS_ANSWER = ("switch", "deploy", "split-unload")   # model changes that stop the running split model
+
+
+def split_answering(backend):
+    """True while the split model is in the middle of an answer. Unknown (no model, no slot info) is False."""
+    try:
+        return bool((backend.split_slots() or {}).get("processing"))
+    except Exception:  # noqa: BLE001 -- missing slot info must never block a model change
+        return False
+
 def register(ctx, args):
     if getattr(args, "demo", False):
         import demoai
@@ -1535,6 +1546,17 @@ def register(ctx, args):
         action = str(body.get("action", ""))
         if action in ("cli", "restart-cluster", "reboot-cluster", "remove-node", "relink") and h._forwarded() is not None:
             return h._json({"ok": False, "error": "This only works over Tailscale or your own network, not through public access."}, 403)
+        if action in CUTS_ANSWER and body.get("force") is not True and split_answering(backend):
+            # Hermes (or another chat) is mid-answer on this model: switching now would cut it off. The page
+            # waits and retries (chat auto-load) or asks first and resends with force (Models tab).
+            try:
+                model = ((backend.store.snapshot()["state"] or {}).get("ai") or {}).get("split", {}).get("model")
+            except Exception:  # noqa: BLE001 -- only for the message
+                model = None
+            model = (model or "the loaded model").replace(".gguf", "")
+            return h._json({"ok": False, "answering": True,
+                            "error": "The loaded model is answering another chat (%s). Wait for it to finish, or switch anyway "
+                                     "and that answer is cut off." % model}, 409)
         try:
             h._json({"ok": True, "job": backend.run(action, body)})
         except AIError as e:
