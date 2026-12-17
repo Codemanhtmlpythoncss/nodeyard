@@ -212,6 +212,9 @@ def prepare_chat_target(backend, target, body, rows):
                 return "split", ""  # an in-progress load already owns the model slot
             if not sp.get("stale"):
                 return "split", backend.run("split-load", {})
+        if sp and sp.get("ready") and not sp.get("stale") and model_answering(backend):
+            # Switching now would cut off another chat mid-answer (Hermes side tasks used to do this).
+            raise aiapi.AIError("%s %s is still answering another chat). Wait for it to finish." % (ANSWERING, sp.get("model") or "the loaded model"), 409)
         ctx = body.get("ctx") or body.get("context_length") or (sp.get("ctx") if sp else None) or 8192
         return "split", backend.run("switch", {"local": True, "file": file, "ctx": ctx, "keep_old": True})
     return target, ""
@@ -384,12 +387,25 @@ def collect_openai_stream(conn, resp, requested_model):
     return result
 
 
+ANSWERING = "Not switching models yet (the loaded model"
+
+
+def model_answering(backend):
+    """True while the running split model is in the middle of an answer. Unknown counts as not answering."""
+    try:
+        return bool((backend.split_slots() or {}).get("processing"))
+    except Exception:  # noqa: BLE001 -- no slot info must never block a switch
+        return False
+
+
 def is_busy(err):
-    """True when a model change could not start only because another one is still running."""
-    return getattr(err, "code", None) == 409 and str(err).startswith("Another change to the model")
+    """True when a model change could not start only because something else must finish first."""
+    return getattr(err, "code", None) == 409 and (str(err).startswith("Another change to the model") or str(err).startswith(ANSWERING))
 
 
 def busy_line(err, waited):
+    if str(err).startswith(ANSWERING):
+        return "⏳ The loaded model is finishing another chat's answer. Your model loads right after it, waited %ds…\n" % int(waited)
     m = re.search(r"\((.*)\)", str(err))
     what = (" (" + m.group(1)[:120] + ")") if m else ""
     return "⏳ Another model change is running%s. Your model loads right after it, waited %ds…\n" % (what, int(waited))

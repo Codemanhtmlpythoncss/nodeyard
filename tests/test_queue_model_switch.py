@@ -63,5 +63,36 @@ class QueueSwitchTests(unittest.TestCase):
             controlapi.wait_for_split_load(backend, "m", "", Turn(), clock=Clock(), pause=lambda s: None, start=start)
 
 
+    def _backend(self, processing):
+        class B:
+            started = []
+
+            def split_slots(self):
+                return {"processing": processing}
+
+            def run(self, action, params):
+                self.started.append(action)
+                return "job"
+        b = B()
+        b.store = SimpleNamespace(snapshot=lambda: {"state": {"ai": {"split": {"model": "old.gguf", "ready": True, "ctx": 8192}}}})
+        return b
+
+    def test_no_switch_while_loaded_model_is_answering(self):
+        b = self._backend(True)
+        rows = [{"id": "split:new.gguf", "kind": "split", "file": "new.gguf"}]
+        with self.assertRaises(aiapi.AIError) as e:
+            controlapi.prepare_chat_target(b, "split:new.gguf", {}, rows)
+        self.assertTrue(controlapi.is_busy(e.exception))
+        self.assertIn("finishing another chat", controlapi.busy_line(e.exception, 5))
+        self.assertEqual(b.started, [])
+
+    def test_switches_when_idle_and_same_model_never_waits(self):
+        b = self._backend(False)
+        rows = [{"id": "split:new.gguf", "kind": "split", "file": "new.gguf"}, {"id": "split:old.gguf", "kind": "split", "file": "old.gguf"}]
+        self.assertEqual(controlapi.prepare_chat_target(b, "split:new.gguf", {}, rows), ("split", "job"))
+        busy = self._backend(True)
+        self.assertEqual(controlapi.prepare_chat_target(busy, "split:old.gguf", {}, rows), ("split", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
