@@ -807,7 +807,7 @@
       if (!msg.error && !msg.content && !msg.tools.length) msg.error = ctrl.signal.aborted ? "Stopped." : "The AI sent an empty answer.";
       if (msg.error === "Stopped." && (msg.content || msg.tools.length)) msg.error = "";
       msg.meta = [usage && usage.tok_s ? usage.tok_s + " tokens/s" : "", msg.tools.length ? msg.tools.length + " tool call" + (msg.tools.length === 1 ? "" : "s") : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
-      A.stream = null; paintSend(); saveChats(); paintLast(); refreshChat();
+      A.stream = null; paintSend(); saveChats(); paintLast(); refreshChat(); refreshLoaded();
       if (!msg.lost) setTimeout(() => { syncBack(c); autoRun(c, msg); }, 50);
     }
   }
@@ -1136,8 +1136,22 @@
     if (m.web && m.web.text && !prune) out += "\n\n<web_results query=\"" + m.web.query.replace(/"/g, "'") + "\">\n" + m.web.text + "\n</web_results>";
     return images.length ? [{ type: "text", text: out }, ...images] : out;
   };
+  // Chats whose AI helper is still running on the server. Each one holds memory and one of the few helper slots,
+  // so the list marks them and offers "unload": close the helper, keep every message.
+  A.loaded = A.loaded || new Set();
+  async function refreshLoaded() {
+    try { const r = await getJSON("/api/ai/agent/loaded"); A.loaded = new Set(r.chats || []); } catch (_) { return; }
+    renderChatList();
+  }
+  function unloadChat(id) {
+    if (A.stream && A.stream.chat === id) A.stream.ctrl.abort();
+    A.loaded.delete(id); renderChatList();
+    postJSON("/api/ai/agent/reset", { chat: id }).then(() => { toast("Chat unloaded. Its messages are kept."); refreshLoaded(); }).catch(() => toast("Could not unload that chat."));
+  }
+  setInterval(() => { if (!document.hidden && $("#chat-list")) refreshLoaded(); }, 20000);
+  setTimeout(() => { if ($("#chat-list")) refreshLoaded(); }, 1500);
   function renderChatList() {
-    setHTML($("#chat-list"), A.chats.map((c) => raw('<div class="chat-item' + (c.id === A.cur ? " on" : "") + '" data-ai="open-chat" data-id="' + esc(c.id) + '"><span>' + esc(c.title) + (c.remote ? ' <span class="chip small" title="From ' + esc(c.remote.source || "yardcode") + (c.remote.host ? " on " + esc(c.remote.host) : "") + '">' + esc(c.remote.source || "yardcode") + "</span>" : "") + '</span><button class="x" data-ai="del-chat" data-id="' + esc(c.id) + '" aria-label="Delete chat">×</button></div>')));
+    setHTML($("#chat-list"), A.chats.map((c) => { const up = A.loaded.has(c.id); return raw('<div class="chat-item' + (c.id === A.cur ? " on" : "") + (up ? " loaded" : "") + '" data-ai="open-chat" data-id="' + esc(c.id) + '">' + (up ? '<i class="dot" title="Loaded: its AI helper is running"></i>' : "") + '<span>' + esc(c.title) + (c.remote ? ' <span class="chip small" title="From ' + esc(c.remote.source || "yardcode") + (c.remote.host ? " on " + esc(c.remote.host) : "") + '">' + esc(c.remote.source || "yardcode") + "</span>" : "") + '</span>' + (up ? '<button class="x un" data-ai="unload-chat" data-id="' + esc(c.id) + '" title="Unload: close its AI helper, keep the chat" aria-label="Unload chat">⏏</button>' : "") + '<button class="x" data-ai="del-chat" data-id="' + esc(c.id) + '" aria-label="Delete chat">×</button></div>'); }));
   }
   const webChips = (m) => m.web && m.web.sources && m.web.sources.length ? '<details class="srcs"><summary>Searched the web · ' + m.web.sources.length + " source" + (m.web.sources.length === 1 ? "" : "s") + "</summary>" +
     m.web.sources.map((x) => '<a href="' + esc(x.url) + '" target="_blank" rel="noopener noreferrer nofollow">' + esc(x.title || x.url) + '</a>').join("") + "</details>" : "";
@@ -1599,7 +1613,7 @@
       if (msg.error === "Stopped." && msg.content) msg.error = "";
       A.stream = null;
       paintSend();
-      saveChats(); paintLast(); refreshChat();
+      saveChats(); paintLast(); refreshChat(); refreshLoaded();
       if (!msg.lost) setTimeout(() => { syncBack(c); autoRun(c, msg); }, 50);
     }
   }
@@ -2158,6 +2172,7 @@
     const a = el.dataset.ai, c = curChat();
     if (a === "new-chat") { newChat(); buildChat(); }
     else if (a === "open-chat") { A.cur = el.dataset.id; saveChats(); buildChat(); }
+    else if (a === "unload-chat") { e.stopPropagation(); unloadChat(el.dataset.id); }
     else if (a === "del-chat") { e.stopPropagation(); const gone = A.chats.find((x) => x.id === el.dataset.id); if (gone && gone.remote) postJSON("/api/v1/chats/delete", { id: gone.remote.id }).catch(() => {}); postJSON("/api/ai/agent/reset", { chat: el.dataset.id }).catch(() => {});  /* close its AI helper too, so it doesn't hold a slot */ A.chats = A.chats.filter((x) => x.id !== el.dataset.id); if (A.cur === el.dataset.id) A.cur = (A.chats[0] || {}).id || ""; saveChats(); buildChat(); }
     else if (a === "clear-chat" && c) { if (TALK.on) talkEnd(); stopReading(); if (A.stream) A.stream.ctrl.abort(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); c.messages = []; c.summary = ""; c.summaryUpTo = 0; c.title = "New chat"; saveChats(); renderThread(); renderChatList(); refreshChat(); }
     else if (a === "compress-now" && c) { compressChat(c, { manual: true }); }
