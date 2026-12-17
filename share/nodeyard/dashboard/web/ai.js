@@ -514,6 +514,19 @@
     const searchChip = searchOff() ? raw('<button class="chip btnlike warn" data-ai-tab-link="permissions" title="The AI answers without searching the web">web search off</button>') : "";
     setHTML($("#ai-status"), html`${permChip} ${searchChip} ${modelChip}`);
   }
+  async function postRun(action, params) {
+    const body = Object.assign({ action }, params || {});
+    let r;
+    try { r = await postJSON("/api/run", body); }
+    catch (e) { toast(e.message || "Couldn't reach the dashboard server."); return null; }
+    if (r.answering) {
+      const yes = await dialog("Model is answering", html`The model is answering another chat right now. Switch anyway? That answer will be cut off.`, "Switch anyway", { danger: true });
+      if (!yes) { toast("Not switched."); return null; }
+      try { r = await postJSON("/api/run", Object.assign({}, body, { force: true })); }
+      catch (e) { toast(e.message || "Couldn't reach the dashboard server."); return null; }
+    }
+    return r;
+  }
   async function startAIJob(button, action, params, onDone) {
     if (button && button.dataset.aiStarting === "1") return;
     const oldHTML = button && button.innerHTML;
@@ -522,7 +535,14 @@
       button.disabled = true;
       button.textContent = "Starting…";
     }
-    try { await startJob(action, params, onDone); }
+    try {
+      if (action === "split-unload") {
+        const r = await postRun(action, params);
+        if (!r) return;
+        if (!r.ok) { toast(r.error || "Couldn't start that."); return; }
+        openJob(r.job, onDone);
+      } else await startJob(action, params, onDone);
+    }
     finally {
       if (button) {
         delete button.dataset.aiStarting;
@@ -609,7 +629,7 @@
   async function autoLoad(c, want) {
     const sp = S.d.ai && S.d.ai.split, name = ((want && want.file) || (sp && sp.model) || "the model").replace(/\.gguf$/i, "");
     const initialModel = sp && sp.model, queuedUntil = Date.now() + 25 * 60 * 1000;
-    const loading = A.loadingModel = { chat: c.id, file: (want && want.file) || (sp && sp.model) || "", name, t0: Date.now(), cancelled: false, line: "", waitingFor: "" };
+    const loading = A.loadingModel = { chat: c.id, file: (want && want.file) || (sp && sp.model) || "", name, t0: Date.now(), cancelled: false, line: "", waitingFor: "", answering: false };
     paintSend(); refreshChat();
     try {
       const startLoad = () => {
@@ -626,15 +646,15 @@
         r = await startLoad();
         if (loading.cancelled) return false;
         if (r.ok) break;
-        const waitingFor = busyChange(r.error);
+        const waitingFor = r.answering ? "the model to finish another chat's answer" : busyChange(r.error);
         if (!waitingFor) { toast(r.error || "Couldn't start loading the model."); return false; }
         if (Date.now() >= queuedUntil) { toast("Waited 25 minutes for another model change to finish. Please send your message again."); return false; }
-        loading.waitingFor = waitingFor; refreshChat();
+        loading.waitingFor = waitingFor; loading.answering = !!r.answering; refreshChat();
         await sleep(Math.min(3000, queuedUntil - Date.now()));
         if (loading.cancelled) return false;
         if (Date.now() >= queuedUntil) { toast("Waited 25 minutes for another model change to finish. Please send your message again."); return false; }
       }
-      loading.waitingFor = ""; refreshChat();
+      loading.waitingFor = ""; loading.answering = false; refreshChat();
       if (!alreadyLoading) {
         let status = "running";
         while (status === "running") {
@@ -968,7 +988,7 @@
         if (dl) { A.wanted = { file: dl.file, size: dl.size, node: dl.node }; store.set("ai.wanted", JSON.stringify(A.wanted)); refreshModelPick(); refreshChat(); toast(dl.file.replace(/\.gguf$/i, "") + " will load when you send your next message."); }
         else if (!hit) toast("No model matches “" + arg + "”."); else { c.target = hit.id; saveChats(); refreshChat(true); toast("Using " + hit.name); } break;
       }
-      case "unload": { const v = await dialog("Unload the model?", raw("<p>Nothing can answer until you load one again. Its memory is freed on every machine.</p>"), "Unload"); if (v) { const r = await postJSON("/api/run", { action: "split-unload" }); toast(r.ok ? "Unloading…" : (r.error || "Couldn't unload.")); } break; }
+      case "unload": { const v = await dialog("Unload the model?", raw("<p>Nothing can answer until you load one again. Its memory is freed on every machine.</p>"), "Unload"); if (v) { const r = await postRun("split-unload"); if (r) toast(r.ok ? "Unloading…" : (r.error || "Couldn't unload.")); } break; }
       case "max": if (!arg) toast(c.max_tokens ? "Replies stop at " + c.max_tokens + " tokens." : "No limit on the reply length."); else if (/^(none|no|off|unlimited|0)$/i.test(arg)) { c.max_tokens = 0; saveChats(); toast("No limit on the reply length."); } else if (+arg > 0) { c.max_tokens = Math.min(65536, Math.max(16, +arg | 0)); saveChats(); toast("Replies stop at " + c.max_tokens + " tokens."); } else toast("Give a number, or none."); refreshChat(); break;
       case "web": c.web = on(arg); saveChats(); toast("Web search first: " + (c.web ? "on" : "off") + (c.web && searchOff() ? " (but web search is off in AI › Permissions)" : "")); break;
       case "search": await setSearch(on(arg) ? "auto" : "off"); break;
@@ -1074,7 +1094,7 @@
     const queuedAt = A.stream && c && A.stream.chat === c.id ? A.stream.queuedAt : 0;
     const cancelLoad = html`<button class="btn small" type="button" data-ai="stop-load" title="Stop waiting here; the model change can continue">Cancel</button>`;
     const loadNote = ld ? ld.cancelled ? html`Cancelling the wait…` :
-      ld.waitingFor ? html`Waiting for another model change to finish (${ld.waitingFor})… ${elapsed} elapsed. ${cancelLoad}` :
+      ld.waitingFor ? (ld.answering ? html`Waiting for ${ld.waitingFor}… ${elapsed} elapsed. ${cancelLoad}` : html`Waiting for another model change to finish (${ld.waitingFor})… ${elapsed} elapsed. ${cancelLoad}`) :
       pct != null ? html`<div>Loading <b>${ld.name}</b> — ${Math.round(pct)}%${eta != null && sl.phase === "loading" ? " · about " + etaText(eta) + " left" : ""} · elapsed ${elapsed}.</div>
         <div class="bar mt" role="progressbar" aria-label="${"Loading " + ld.name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" aria-valuetext="${Math.round(pct)} percent"><i style="width:${pct.toFixed(1)}%"></i></div>
         <div class="row wrap muted small" style="gap:4px 12px;margin-top:6px"><span>Your message goes out when it is ready.</span>${cancelLoad}</div>` :
@@ -1964,8 +1984,12 @@
     const chosen = vals.auto ? [] : nodes.filter((n) => vals["n-" + n.name]).map((n) => n.name);
     if (!vals.auto && !chosen.length) { toast("Pick at least one machine."); return; }
     // Deleting the old model's file is opt-in: a switch must never cost you a download you didn't ask to lose.
-    startJob(sp ? "switch" : "deploy", Object.assign(localNode || localFile ? { local: true } : { repo }, { file, ctx: vals.ctxmax ? "max" : +vals.ctx || 8192, alias: vals.alias, nodes: chosen, keep_old: !vals.purge, kv_cache: vals.kv || "f16" }),
-      (job) => { loadTargets(true); if (job.status === "ok" && old && vals.purge) forgetSavedModel(old); loadDisk(true, true); });
+    const action = sp ? "switch" : "deploy";
+    const params = Object.assign(localNode || localFile ? { local: true } : { repo }, { file, ctx: vals.ctxmax ? "max" : +vals.ctx || 8192, alias: vals.alias, nodes: chosen, keep_old: !vals.purge, kv_cache: vals.kv || "f16" });
+    const r = await postRun(action, params);
+    if (!r) return;
+    if (!r.ok) { toast(r.error || "Couldn't start that."); return; }
+    openJob(r.job, (job) => { loadTargets(true); if (job.status === "ok" && old && vals.purge) forgetSavedModel(old); loadDisk(true, true); });
   }
 
   // ------------------------------------------------------------------ permissions
