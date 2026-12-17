@@ -1956,18 +1956,19 @@
   }
   // the old model's file size on disk (what deleting it frees, caches not counted)
   const fileBytes = (file) => { let b = 0; ((A.disk && A.disk.nodes) || []).forEach((n) => n.items.forEach((it) => { if (it.kind === "model" && it.name === file) b += it.bytes; })); return b; };
+  const ctxmaxCache = new Map();
   async function runModel(repo, file, size, localNode, localFile) {
     const d = S.d, sp = d.ai && d.ai.split, nodes = d.nodes.filter((n) => n.ready && n.mem_total >= 1.5 * GiB);
     const fit = size ? fitFor(size) : null, old = sp && sp.model && sp.model !== file ? sp.model : "", oldBytes = old ? fileBytes(old) : 0, have = !!localNode || !!localFile || installed().some((m) => m.file === file);
     const alias = file.replace(/\.gguf$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 40);
-    const vals = await dialog(old ? "Switch the AI model" : "Run this model across your machines", html`<p style="margin-top:0">${repo ? html`<b>${repo}</b><br>` : ""}<span class="mono small">${file}</span>${size ? " · " + fmt.bytes(size) : ""}${localNode ? " · on " + localNode : ""}</p>
+    const pending = dialog(old ? "Switch the AI model" : "Run this model across your machines", html`<p style="margin-top:0">${repo ? html`<b>${repo}</b><br>` : ""}<span class="mono small">${file}</span>${size ? " · " + fmt.bytes(size) : ""}${localNode ? " · on " + localNode : ""}</p>
       ${fit ? html`<p>${verdict(fit.split)} It needs about ${fmt.bytes(fit.need)} of your ${fmt.bytes(fit.free)} of free memory${old ? " (counting what the old model frees)" : ""}.</p>` : ""}
       <p class="muted small">${localNode ? "It's already downloaded on " + localNode + ", so it runs from there (" + localNode + " coordinates) and starts in a few minutes." : have ? "It's already downloaded, so it starts in a few minutes." : "It downloads first" + (size ? " (" + fmt.bytes(size, 1) + ")" : "") + ", then loads."}</p>
       ${old ? html`<div class="note"><b>First, ${sp.alias || old} is unloaded:</b> its servers stop and every machine gets its memory back. Its file stays on disk, so switching back is quick.
         <label class="check" style="margin-top:8px"><input type="checkbox" data-v="purge"> <span>Also delete its file and weight caches from every machine${oldBytes ? html` (frees ${fmt.bytes(oldBytes, 1)} and more)` : ""}</span></label></div>` : ""}
       ${sp && !old ? html`<p style="color:var(--warn)">This restarts the running model with these settings.</p>` : ""}
       <label class="field-l">Name for the API<input class="input" data-v="alias" value="${alias}" spellcheck="false"></label>
-      <label class="field-l">Context length (how much text it can remember: attached files count)<input class="input" data-v="ctx" type="number" min="512" max="131072" step="512" value="${(sp && sp.model === file && +sp.ctx) || chatDefaults().context_length}"></label>
+      <label class="field-l">Context length (how much text it can remember: attached files count)<input class="input" data-v="ctx" type="number" min="512" max="131072" step="512" value="${(sp && sp.model === file && +sp.ctx) || chatDefaults().context_length}"><span class="muted small" data-ctxmax-hint style="display:block;margin-top:4px"></span></label>
       <label class="check" style="margin-top:6px"><input type="checkbox" data-v="ctxmax" ${!(sp && sp.model === file) && chatDefaults().context_max ? raw("checked") : ""}> <span><b>Max for RAM</b> — use the largest context the free memory fits, its cache spread across the machines (ignores the number above)</span></label>
       <label class="field-l">Conversation memory (KV cache)<select class="select" data-v="kv">
         <option value="f16">Full precision</option>
@@ -1980,6 +1981,58 @@
         <div class="faint small" style="margin-top:6px">The ticks only count when automatic is off.</div></div>
       <p class="muted small">${localNode || localFile ? "The saved model file is reused; no download is needed. You can close the progress window and watch on the Models tab." : "The file (" + fmt.bytes(size, 1) + ") goes to the machine with the most free disk, then each machine loads its share. Use “Check speed” in the file list to see the plan and its estimated speed first. You can close the progress window and watch on the Models tab."}</p>`,
     old ? "Switch" : "Run it");
+    queueMicrotask(() => {
+      const body = $("#confirmbody"), ctx = body.querySelector('[data-v="ctx"]'), ctxmax = body.querySelector('[data-v="ctxmax"]'), hint = body.querySelector("[data-ctxmax-hint]"), ctxLabel = ctx.parentElement;
+      let savedCtx = ctx.value, wasMax = false, requestSeq = 0, lastKey = "";
+      const showAnswer = (answer) => {
+        ctx.value = String(answer.ctx);
+        const context = Math.round(answer.ctx).toLocaleString(), ceiling = Math.round(answer.max).toLocaleString();
+        hint.textContent = answer.max > answer.ctx
+          ? "Max for RAM: " + context + " tokens (the RAM could hold up to " + ceiling + "; the rest is kept for the compute buffer)"
+          : "Max for RAM: " + context + " tokens (the RAM ceiling is " + ceiling + ").";
+        if (answer.loaded) hint.textContent += " Worked out while " + answer.loaded + " holds memory, so the real max is higher once it unloads (the load works it out again then).";
+        hint.style.color = "";
+      };
+      const updateCtxMax = () => {
+        const active = ctxmax.checked;
+        if (active !== wasMax) {
+          if (active) savedCtx = ctx.value;
+          else ctx.value = savedCtx;
+        }
+        wasMax = active;
+        ctx.disabled = active;
+        ctxLabel.style.opacity = active ? "0.55" : "";
+        if (!active) {
+          requestSeq++; lastKey = ""; hint.textContent = ""; hint.style.color = "";
+          return;
+        }
+        const kv = body.querySelector('[data-v="kv"]').value || "f16", auto = body.querySelector('[data-v="auto"]').checked;
+        const nodes = auto ? "" : Array.from(body.querySelectorAll('input[type="checkbox"][data-v^="n-"]:checked')).map((el) => el.dataset.v.slice(2)).join(",");
+        const key = JSON.stringify([file, kv, nodes]);
+        if (key === lastKey) return;
+        lastKey = key;
+        const seq = ++requestSeq, cached = ctxmaxCache.get(key);
+        if (cached) { showAnswer(cached); return; }
+        ctx.value = ""; hint.textContent = "Working out the max…"; hint.style.color = "";
+        const url = "/api/ai/ctxmax?file=" + encodeURIComponent(file) + "&repo=" + encodeURIComponent(repo || "") + "&local=" + (localNode || localFile ? "1" : "0") + "&kv=" + encodeURIComponent(kv) + "&nodes=" + encodeURIComponent(nodes);
+        getJSON(url).then((r) => {
+          if (seq !== requestSeq || !ctxmax.checked) return;
+          if (r && r.ok && Number.isFinite(+r.ctx) && +r.ctx > 0) {
+            const answer = { ctx: +r.ctx, max: Number.isFinite(+r.max) && +r.max > 0 ? +r.max : +r.ctx, loaded: r.measured_with || "" };
+            ctxmaxCache.set(key, answer); showAnswer(answer);
+          } else { hint.textContent = r && r.error || "Couldn't work out the max."; hint.style.color = "var(--bad)"; }
+        }).catch(() => {
+          if (seq !== requestSeq || !ctxmax.checked) return;
+          hint.textContent = "Couldn't reach the dashboard server."; hint.style.color = "var(--bad)";
+        });
+      };
+      ctxmax.addEventListener("change", updateCtxMax);
+      body.querySelector('[data-v="kv"]').addEventListener("change", updateCtxMax);
+      body.querySelector('[data-v="auto"]').addEventListener("change", updateCtxMax);
+      body.querySelectorAll('input[type="checkbox"][data-v^="n-"]').forEach((el) => el.addEventListener("change", updateCtxMax));
+      updateCtxMax();
+    });
+    const vals = await pending;
     if (!vals) return;
     const chosen = vals.auto ? [] : nodes.filter((n) => vals["n-" + n.name]).map((n) => n.name);
     if (!vals.auto && !chosen.length) { toast("Pick at least one machine."); return; }

@@ -1456,6 +1456,27 @@ class Live:
 # --------------------------------------------------------------------------- the pages' routes
 
 
+
+CTXMAX_TTL = 120     # seconds a "Max for RAM" answer is reused
+CTXMAX_WAIT = 90     # seconds to wait for its dry-run plan
+
+
+def parse_ctxmax(text):
+    """{"ctx": N, "max": M} from a --ctx max plan's output, or None."""
+    m = re.search(r"Context: (\d+) tokens", text) or re.search(r"Context set to (\d+) tokens", text)
+    if not m:
+        return None
+    ctx = int(m.group(1))
+    top = re.search(r"could hold up to (\d+)", text)
+    return {"ctx": ctx, "max": max(ctx, int(top.group(1))) if top else ctx}
+
+
+def split_now(backend):
+    try:
+        return ((backend.store.snapshot()["state"] or {}).get("ai") or {}).get("split") or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
 CUTS_ANSWER = ("switch", "deploy", "split-unload")   # model changes that stop the running split model
 
 
@@ -1533,6 +1554,52 @@ def register(ctx, args):
         if v is None:
             return h._json({"ok": False, "error": "No such task."}, 404)
         h._json(dict(v, ok=True))
+
+    # "Max for RAM" in the Run/Switch dialog: the context a --ctx max load would really get. A dry-run plan
+    # (the same sizing the load does), read off its output. Cached a couple of minutes per choice.
+    ctxmax_cache = {}
+
+    def ctxmax(h, q):
+        one = lambda k: str((q.get(k) or [""])[0])  # noqa: E731
+        p = {"file": one("file"), "ctx": "max", "kv_cache": one("kv") or "f16"}
+        if one("local") == "1":
+            p["local"] = True
+        else:
+            p["repo"] = one("repo")
+        chosen = [n for n in one("nodes").split(",") if n]
+        if chosen:
+            p["nodes"] = chosen
+        key = json.dumps(p, sort_keys=True)
+        hit = ctxmax_cache.get(key)
+        if hit and time.time() - hit[0] < CTXMAX_TTL:
+            return h._json(dict(hit[1], ok=True))
+        try:
+            jid = backend.run("plan", p)
+        except AIError as e:
+            return fail(h, e)
+        lines, since, status, end = [], 0, "running", time.time() + CTXMAX_WAIT
+        while time.time() < end:
+            v = backend.job(jid, since) or {}
+            lines += [x if isinstance(x, str) else str((x or {}).get("text", "")) for x in v.get("lines") or []]
+            since, status = v.get("next", since), v.get("status") or "failed"
+            if status != "running":
+                break
+            time.sleep(1)
+        if status == "running":
+            try:
+                backend.cancel_job(jid)
+            except AIError:
+                pass
+            return h._json({"ok": False, "error": "Working out the max took too long. The model still sizes it when it loads."})
+        out = parse_ctxmax("\n".join(lines))
+        if not out:
+            last = next((ln.strip() for ln in reversed(lines) if ln.strip()), "")
+            return h._json({"ok": False, "error": "Couldn't work out the max%s" % (": " + last[:200] if last else ".")})
+        sp = split_now(backend)
+        if sp.get("model") and sp.get("loaded"):
+            out["measured_with"] = sp["model"]   # its memory counted as used: the real max is higher once it unloads
+        ctxmax_cache[key] = (time.time(), out)
+        h._json(dict(out, ok=True))
 
     def cancel_job(h, body):
         jid = str(body.get("id", ""))[:64]
@@ -1673,7 +1740,7 @@ def register(ctx, args):
             h._json({"ok": False, "error": str(e)}, 502)
 
     ctx.post_routes["/api/ai/web"] = web
-    ctx.get_routes.update({"/api/ai/targets": targets, "/api/ai/search": search, "/api/ai/files": files, "/api/job": job, "/api/ai/ollama": ollama,
+    ctx.get_routes.update({"/api/ai/targets": targets, "/api/ai/search": search, "/api/ai/files": files, "/api/job": job, "/api/ai/ctxmax": ctxmax, "/api/ai/ollama": ollama,
                            "/api/ai/models": disk_models})
     act = {"at": 0.0, "data": None, "lock": threading.Lock()}
 
