@@ -68,7 +68,7 @@ class NonStreamingAPITests(unittest.TestCase):
         handler = Handler(server)
         route = register_chat(backend)
 
-        def wait_then_disconnect(_backend, _model_id, _job_id, _turn, client_gone=lambda: False):
+        def wait_then_disconnect(_backend, _model_id, _job_id, _turn, client_gone=lambda: False, **_kw):
             client.close()
             return not client_gone()
 

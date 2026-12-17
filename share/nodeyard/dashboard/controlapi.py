@@ -212,6 +212,9 @@ def prepare_chat_target(backend, target, body, rows):
                 return "split", ""  # an in-progress load already owns the model slot
             if not sp.get("stale"):
                 return "split", backend.run("split-load", {})
+        if sp and sp.get("ready") and not sp.get("stale") and model_answering(backend):
+            # Switching now would cut off another chat mid-answer (Hermes side tasks used to do this).
+            raise aiapi.AIError("%s %s is still answering another chat). Wait for it to finish." % (ANSWERING, sp.get("model") or "the loaded model"), 409)
         ctx = body.get("ctx") or body.get("context_length") or (sp.get("ctx") if sp else None) or 8192
         return "split", backend.run("switch", {"local": True, "file": file, "ctx": ctx, "keep_old": True})
     return target, ""
@@ -384,9 +387,37 @@ def collect_openai_stream(conn, resp, requested_model):
     return result
 
 
+ANSWERING = "Not switching models yet (the loaded model"
+
+
+def model_answering(backend):
+    """True while the running split model is in the middle of an answer. Unknown counts as not answering."""
+    try:
+        return bool((backend.split_slots() or {}).get("processing"))
+    except Exception:  # noqa: BLE001 -- no slot info must never block a switch
+        return False
+
+
+def is_busy(err):
+    """True when a model change could not start only because something else must finish first."""
+    return getattr(err, "code", None) == 409 and (str(err).startswith("Another change to the model") or str(err).startswith(ANSWERING))
+
+
+def busy_line(err, waited):
+    if str(err).startswith(ANSWERING):
+        return "⏳ The loaded model is finishing another chat's answer. Your model loads right after it, waited %ds…\n" % int(waited)
+    m = re.search(r"\((.*)\)", str(err))
+    what = (" (" + m.group(1)[:120] + ")") if m else ""
+    return "⏳ Another model change is running%s. Your model loads right after it, waited %ds…\n" % (what, int(waited))
+
+
 def wait_for_split_load(backend, model_id, job_id, turn, client_gone=lambda: False, timeout=1800,
-                        clock=time.monotonic, pause=time.sleep):
-    """Follow a split model load, emitting live OpenAI-shaped telemetry every 30 seconds."""
+                        clock=time.monotonic, pause=time.sleep, start=None):
+    """Follow a split model load, emitting live OpenAI-shaped telemetry every LOAD_UPDATE_SECONDS.
+
+    start: when the load could not begin because another model change was running, a callable that tries
+    again. Until it gets going the client sees a "waiting" line instead of an error, and the model that is up
+    meanwhile (the old one) is never mistaken for the one asked for."""
     started = clock()
     next_update = started
     samples = []
@@ -394,6 +425,20 @@ def wait_for_split_load(backend, model_id, job_id, turn, client_gone=lambda: Fal
         if client_gone():
             return False
         now = clock()
+        if start is not None:
+            try:
+                job_id, start = start(), None
+                next_update = now
+            except aiapi.AIError as e:
+                if not is_busy(e):
+                    raise
+                if now >= next_update:
+                    turn.push(loading_chunk(turn.id, model_id, "clustered", "waiting", None, None, text=busy_line(e, now - started)))
+                    next_update = now + LOAD_UPDATE_SECONDS
+                if now - started >= timeout:
+                    raise aiapi.AIError("Timed out waiting for the other model change to finish.", 504)
+                pause(1)
+                continue
         state = (backend.store.snapshot().get("state") or {})
         sp = (state.get("ai") or {}).get("split") or {}
         if sp.get("ready") and not sp.get("stale"):
@@ -450,7 +495,7 @@ def client_disconnected(handler):
         return True
 
 
-def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_split, load_job):
+def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_split, load_job, start_later=None):
     """Handle an OpenAI non-stream request while upstream model services stream internally."""
     class SilentTurn:
         id = secrets.token_hex(8)
@@ -495,7 +540,7 @@ def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_
             monitor.start()
 
     try:
-        if wait_for_split and not wait_for_split_load(backend, requested_model, load_job, turn, client_gone=disconnected):
+        if wait_for_split and not wait_for_split_load(backend, requested_model, load_job, turn, client_gone=disconnected, start=start_later):
             return None
         if disconnected():
             return None
@@ -910,19 +955,28 @@ def register(ctx, args):
         for key in ("logprobs", "top_logprobs", "logit_bias", "service_tier", "store"):
             if key in body and body[key] not in (None, False, 0, {}):
                 return openai_error(h, "%s is not supported by this model gateway." % key, 400)
+        start_later = None
         if target == "split" or target.startswith("split:"):
             try:
                 rows, _ = describe(backend)
-                target, load_job = prepare_chat_target(backend, target, body, rows)
-                split = split_state(backend) or {}
-                wait_for_split = not (split.get("ready") and not split.get("stale"))
+                asked = target
+                try:
+                    target, load_job = prepare_chat_target(backend, asked, body, rows)
+                    split = split_state(backend) or {}
+                    wait_for_split = not (split.get("ready") and not split.get("stale"))
+                except aiapi.AIError as e:
+                    if not is_busy(e):
+                        raise
+                    # Another load/switch owns the model right now: queue behind it instead of failing.
+                    target, wait_for_split = "split", True
+                    start_later = lambda: prepare_chat_target(backend, asked, body, describe(backend)[0])[1]
             except aiapi.AIError as e:
                 return openai_error(h, str(e), getattr(e, "code", 502))
         if target == "split":
             # Agents are told the window is ctxfit.AGENT_WINDOW; make this request fit the one really loaded.
             split = split_state(backend) or {}
             try:
-                n_ctx = int(body.get("ctx") or body.get("context_length") or split.get("ctx") or 8192) if load_job else int(split.get("ctx") or 8192)
+                n_ctx = int(body.get("ctx") or body.get("context_length") or split.get("ctx") or 8192) if (load_job or start_later) else int(split.get("ctx") or 8192)
                 fitted, fitted_tools, fitted_max, report = ctxfit.fit(payload["messages"], payload.get("tools"), n_ctx, payload.get("max_tokens") or 0)
             except (TypeError, ValueError) as e:
                 return openai_error(h, str(e), 400)
@@ -935,7 +989,7 @@ def register(ctx, args):
             payload["return_progress"] = True   # llama.cpp's prompt-reading progress, for streaming clients
         # OpenAI Chat Completions defaults to JSON unless the caller explicitly requests streaming.
         if not streaming:
-            return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job)
+            return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
         # Headers and a keep-alive go out at once, and then every 15 s while the model reads the prompt: the Mac app
         # gives up after 30 s without a byte, and a big prompt takes longer than that before the first word. The
         # model's own failures arrive as an error event in the stream. These clients don't resume, so when one goes
@@ -948,7 +1002,7 @@ def register(ctx, args):
             ollama_stop = None
             try:
                 if wait_for_split and not wait_for_split_load(backend, requested_model, load_job, turn,
-                                                               client_gone=lambda: box.get("gone", False)):
+                                                               client_gone=lambda: box.get("gone", False), start=start_later):
                     turn.finish("stopped", "The client left while the model was loading.")
                     return
                 if target.startswith("ollama:") and ollama_loaded(backend, target) is not True:
