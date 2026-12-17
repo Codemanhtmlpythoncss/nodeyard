@@ -151,9 +151,14 @@ def model_display_id(internal_id, kind, name, model_file):
     "split", which is useless in a model picker. Ollama ids (and anything else) pass through."""
     if kind not in ("split", "clustered"):
         return internal_id
-    token = str(name or "").strip()
-    if not token or " " in token:          # "split model" or blank -> use the file name instead
-        token = _split_base_name(model_file)
+    # The file's name first: it stays the same whether the model is loaded or not, and it is what people
+    # type into Hermes. (The deployment alias is cut to 40 characters, so a loaded model used to change id
+    # and Hermes could no longer find its context length.) The alias still resolves in chat requests.
+    token = _split_base_name(model_file)
+    if not token:
+        token = str(name or "").strip()
+        if " " in token:                    # "split model" -> useless in a picker
+            token = ""
     return token or internal_id
 
 
