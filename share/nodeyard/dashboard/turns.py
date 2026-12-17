@@ -43,6 +43,7 @@ class Turn:
         self.ended_at = 0.0
         self.readers = 0
         self.cancel = None         # set by the worker: stops the model or the agent
+        self.ping = None           # bytes: a real (empty) event to send while idle, for clients that ignore comments
 
     @property
     def finished(self):
@@ -99,7 +100,9 @@ class Turn:
                         out = b"".join(b"id: %d\ndata: %s\n\n" % (n + i, f) for i, f in enumerate(batch))
                         n += len(batch)
                     elif not ended:
-                        out = b": ping\n\n"
+                        # OpenAI SDKs drop SSE comments, so agents (Hermes) saw no chunk for minutes while the
+                        # model read a long prompt and gave up as "stale": API turns send an empty delta instead.
+                        out = b"data: %s\n\n" % self.ping if self.ping else b": ping\n\n"
                     else:
                         out = b""
                     if out:
