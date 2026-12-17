@@ -918,6 +918,8 @@ def main():
     turns.register(ctx, a)
     import aisearch      # whether the AI may search the web (enforced by every AI route)
     aisearch.register(ctx, a)
+    import agentprompt   # how much API apps' (Hermes') prompts are shrunk before the model reads them
+    agentprompt.register(ctx, a)
     if importlib.util.find_spec("aiapi"):
         import aiapi
         aiapi.register(ctx, a)
