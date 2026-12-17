@@ -580,6 +580,16 @@
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const aliasFor = (file) => file.replace(/\.gguf$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[-.]+/, "").slice(0, 40) || "model";
+  const elapsedText = (ms) => {
+    const seconds = Math.max(1, Math.floor(ms / 1000));
+    return seconds < 60 ? seconds + " s" : Math.floor(seconds / 60) + " min" + (seconds % 60 ? " " + (seconds % 60) + " s" : "");
+  };
+  const busyChange = (message) => {
+    const prefix = "Another change to the model is still running";
+    if (typeof message !== "string" || !message.startsWith(prefix)) return null;
+    const match = /\(([^)]*)\)/.exec(message);
+    return (match && match[1] ? match[1] : "another model change").slice(0, 120);
+  };
   // does sending need to load the selected model first?
   const WANTED_TTL = 30 * 60 * 1000;
   function wantedStillValid(sp) {
@@ -597,22 +607,47 @@
     if (c && c.target && c.target !== "split" && t) return null;
     if (sp && sp.loaded === false) return { file: sp.model, same: true }; return null; };
   async function autoLoad(c, want) {
-    const sp = S.d.ai && S.d.ai.split, same = !want || want.same || (sp && sp.model === want.file), name = ((want && want.file) || (sp && sp.model) || "the model").replace(/\.gguf$/i, "");
-    A.loadingModel = { chat: c.id, name, t0: Date.now(), cancelled: false, line: "" }; paintSend(); refreshChat();
+    const sp = S.d.ai && S.d.ai.split, name = ((want && want.file) || (sp && sp.model) || "the model").replace(/\.gguf$/i, "");
+    const initialModel = sp && sp.model, queuedUntil = Date.now() + 25 * 60 * 1000;
+    const loading = A.loadingModel = { chat: c.id, file: (want && want.file) || (sp && sp.model) || "", name, t0: Date.now(), cancelled: false, line: "", waitingFor: "" };
+    paintSend(); refreshChat();
     try {
-      const r = same ? await postJSON("/api/run", { action: "split-load" }) : await postJSON("/api/run", { action: sp ? "switch" : "deploy", local: true, file: want.file, ctx: defaultCtx(), alias: aliasFor(want.file), nodes: [], keep_old: true });
-      if (!r.ok) { toast(r.error || "Couldn't start loading the model."); return false; }
-      let status = "running";
-      while (status === "running") {
-        await sleep(1500); if (A.loadingModel.cancelled) return false;
-        const j = await getJSON("/api/job?id=" + encodeURIComponent(r.job) + "&since=0"); status = j.status || "failed";
-        A.loadingModel.line = ((j.lines || []).slice(-1)[0] || "").trim(); refreshChat();
-        if (status === "failed") { toast("Loading failed: " + A.loadingModel.line); return false; }
+      const startLoad = () => {
+        const current = S.d.ai && S.d.ai.split;
+        const sameNow = !want || (current && current.model === want.file) || (want.same && current && current.model === initialModel);
+        if (sameNow) return postJSON("/api/run", { action: "split-load" });
+        return postJSON("/api/run", { action: current ? "switch" : "deploy", local: true, file: want.file, ctx: defaultCtx(), alias: aliasFor(want.file), nodes: [], keep_old: true });
+      };
+      let r, alreadyLoading = false;
+      for (;;) {
+        if (loading.cancelled) return false;
+        const current = S.d.ai && S.d.ai.split;
+        if (current && current.model === loading.file && (current.ready || current.loaded === true)) { alreadyLoading = true; break; }
+        r = await startLoad();
+        if (loading.cancelled) return false;
+        if (r.ok) break;
+        const waitingFor = busyChange(r.error);
+        if (!waitingFor) { toast(r.error || "Couldn't start loading the model."); return false; }
+        if (Date.now() >= queuedUntil) { toast("Waited 25 minutes for another model change to finish. Please send your message again."); return false; }
+        loading.waitingFor = waitingFor; refreshChat();
+        await sleep(Math.min(3000, queuedUntil - Date.now()));
+        if (loading.cancelled) return false;
+        if (Date.now() >= queuedUntil) { toast("Waited 25 minutes for another model change to finish. Please send your message again."); return false; }
+      }
+      loading.waitingFor = ""; refreshChat();
+      if (!alreadyLoading) {
+        let status = "running";
+        while (status === "running") {
+          await sleep(1500); if (loading.cancelled) return false;
+          const j = await getJSON("/api/job?id=" + encodeURIComponent(r.job) + "&since=0"); status = j.status || "failed";
+          loading.line = ((j.lines || []).slice(-1)[0] || "").trim(); refreshChat();
+          if (status === "failed") { toast("Loading failed: " + loading.line); return false; }
+        }
       }
       const end = Date.now() + 25 * 60 * 1000;      // the model server loads in the background: wait until it answers
       for (;;) {
         await loadTargets(true); const t = findTarget("split"); if (t && t.ready) break;
-        if (A.loadingModel.cancelled) return false;
+        if (loading.cancelled) return false;
         if (Date.now() > end) { toast("The model is still loading. Send again in a minute."); return false; }
         await sleep(3000); refreshChat();
       }
@@ -1029,8 +1064,18 @@
     const t = c && findTarget(c.target);
     paintSend();
     const cx = c && t ? chatCtx(t) : 0, used = c && t && cx ? estTokens(chatMessages(c, null)) : 0;
-    const ld = A.loadingModel && c && A.loadingModel.chat === c.id ? A.loadingModel : null, sl = S.d && S.d.ai && S.d.ai.split && S.d.ai.split.load;
-    const loadNote = ld ? html`Loading <b>${ld.name}</b>… ${sl && sl.pct != null && sl.phase === "loading" ? Math.round(sl.pct) + "%" : ld.line ? "(" + ld.line.slice(0, 70) + ")" : ""} · ${Math.round((Date.now() - ld.t0) / 1000)} s. Your message goes out when it is ready. <button class="btn small" type="button" data-ai="stop-load">Don't wait</button>` :
+    const ld = A.loadingModel && c && A.loadingModel.chat === c.id ? A.loadingModel : null, split = S.d && S.d.ai && S.d.ai.split, sl = split && split.load;
+    const pct = sl && sl.pct != null && Number.isFinite(+sl.pct) && ["loading", "warming up"].includes(sl.phase) &&
+      (!ld || !ld.waitingFor) && (!ld || !ld.file || !split.model || split.model === ld.file) ? Math.max(0, Math.min(100, +sl.pct)) : null;
+    const eta = pct == null ? (ld ? loadEta(null) : null) : loadEta(sl, split.model);
+    const elapsed = ld ? elapsedText(Date.now() - ld.t0) : "";
+    const cancelLoad = html`<button class="btn small" type="button" data-ai="stop-load" title="Stop waiting here; the model change can continue">Cancel</button>`;
+    const loadNote = ld ? ld.cancelled ? html`Cancelling the wait…` :
+      ld.waitingFor ? html`Waiting for another model change to finish (${ld.waitingFor})… ${elapsed} elapsed. ${cancelLoad}` :
+      pct != null ? html`<div>Loading <b>${ld.name}</b> — ${Math.round(pct)}%${eta != null && sl.phase === "loading" ? " · about " + etaText(eta) + " left" : ""} · elapsed ${elapsed}.</div>
+        <div class="bar mt" role="progressbar" aria-label="${"Loading " + ld.name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" aria-valuetext="${Math.round(pct)} percent"><i style="width:${pct.toFixed(1)}%"></i></div>
+        <div class="row wrap muted small" style="gap:4px 12px;margin-top:6px"><span>Your message goes out when it is ready.</span>${cancelLoad}</div>` :
+      html`Loading <b>${ld.name}</b>… ${ld.line ? "(" + ld.line.slice(0, 70) + ")" : "Waiting for model progress…"} · elapsed ${elapsed}. Your message goes out when it is ready. ${cancelLoad}` :
       A.wanted && (!findTarget("split") || findTarget("split").ready === false || (S.d.ai.split && S.d.ai.split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
     setHTML($("#chat-note"), loadNote ? loadNote : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
       A.compressing && c && A.compressing === c.id ? html`Compressing the earlier messages… <button class="btn small" type="button" data-ai="stop-compress">Stop</button>` : A.searching && c && A.searching === c.id ? html`Searching the web…` :
@@ -1621,21 +1666,36 @@
   // ------------------------------------------------------------------ models
   // loading progress: the % from the server, an ETA from how fast it has been rising
   const loadHist = [];
+  let loadHistModel = "";
+  function loadEta(ld, model) {
+    const pct = ld && ld.pct != null ? +ld.pct : NaN;
+    if (!ld || !["loading", "warming up"].includes(ld.phase) || !Number.isFinite(pct)) {
+      loadHist.length = 0; loadHistModel = ""; return null;
+    }
+    const now = Date.now() / 1000, key = model || "";
+    if (loadHistModel !== key || (loadHist.length && pct < loadHist[loadHist.length - 1][1])) {
+      loadHist.length = 0; loadHistModel = key;
+    }
+    if (!loadHist.length || loadHist[loadHist.length - 1][1] !== pct) loadHist.push([now, pct]);
+    while (loadHist.length > 2 && now - loadHist[0][0] > 120) loadHist.shift();
+    let eta = ld.eta != null && Number.isFinite(+ld.eta) ? Math.max(0, +ld.eta) : null; // server history survives a reload
+    if (eta == null && loadHist.length >= 2) {
+      const [t0, p0] = loadHist[0], rate = (pct - p0) / (now - t0);
+      if (rate > 0.001) eta = Math.max(0, (100 - pct) / rate);
+    }
+    return eta;
+  }
   function loadBlock(ld) {
-    if (!ld || ld.phase === "ready") { loadHist.length = 0; return ""; }
+    const sp = S.d.ai && S.d.ai.split, eta = loadEta(ld, sp && sp.model);
+    if (!ld || ld.phase === "ready") return "";
     if (ld.phase === "waiting") {
-      const sp = S.d.ai.split, dl = A.disk && (A.disk.downloads || []).find((d) => d.file === sp.model && d.state !== "done");
+      const dl = A.disk && (A.disk.downloads || []).find((d) => d.file === sp.model && d.state !== "done");
       if (ld.why === "downloading" && dl) return html`<div class="mt"><div class="row"><b>Downloading</b><span class="grow"></span>
         <span class="muted small">${dl.size ? Math.min(100, (100 * dl.got) / dl.size).toFixed(0) + "%" : ""}${dl.rate ? " · " + fmt.rate(dl.rate) : ""}${dl.eta != null ? " · about " + etaText(dl.eta) + " left" : ""}</span></div>
         <div class="bar"><i style="width:${dl.size ? Math.min(100, (100 * dl.got) / dl.size).toFixed(1) : 0}%"></i></div><div class="muted small" style="margin-top:6px">Then it loads into memory on each machine.</div></div>`;
       return html`<div class="mt"><div class="row"><b>Waiting</b><span class="grow"></span><span class="muted small">${ld.why === "downloading" ? "for the download to finish" : "getting llama.cpp"}</span></div></div>`;
     }
     if (ld.phase === "starting") return html`<div class="mt muted small">Starting the model server (${ld.why})…</div>`;
-    const now = Date.now() / 1000;
-    if (!loadHist.length || loadHist[loadHist.length - 1][1] !== ld.pct) loadHist.push([now, ld.pct]);
-    while (loadHist.length > 2 && now - loadHist[0][0] > 120) loadHist.shift();
-    let eta = ld.eta != null ? ld.eta : null;  // the server keeps the history (survives a reload)
-    if (eta == null && loadHist.length >= 2) { const [t0, p0] = loadHist[0], rate = (ld.pct - p0) / (now - t0); if (rate > 0.001) eta = (100 - ld.pct) / rate; }
     return html`<div class="mt"><div class="row"><b>${ld.phase === "warming up" ? "Almost ready: warming up" : "Loading into memory"}</b><span class="grow"></span>
         <span class="muted small">${ld.pct.toFixed(0)}%${eta != null && ld.phase === "loading" ? " · about " + etaText(eta) + " left" : ""}</span></div>
       <div class="bar"><i style="width:${ld.pct}%"></i></div>
@@ -2177,7 +2237,7 @@
     else if (a === "clear-chat" && c) { if (TALK.on) talkEnd(); stopReading(); if (A.stream) A.stream.ctrl.abort(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); c.messages = []; c.summary = ""; c.summaryUpTo = 0; c.title = "New chat"; saveChats(); renderThread(); renderChatList(); refreshChat(); }
     else if (a === "compress-now" && c) { compressChat(c, { manual: true }); }
     else if (a === "agent-allow" || a === "agent-always" || a === "agent-deny") { agentReply(c, a); }
-    else if (a === "stop-load") { if (A.loadingModel) A.loadingModel.cancelled = true; }
+    else if (a === "stop-load") { if (A.loadingModel) { A.loadingModel.cancelled = true; refreshChat(); } }
     else if (a === "stop-compress") { if (A.sumCtrl) A.sumCtrl.abort(); }
     else if (a === "chat-settings") settingsPanel();
     else if (a === "bridge-pair") {
