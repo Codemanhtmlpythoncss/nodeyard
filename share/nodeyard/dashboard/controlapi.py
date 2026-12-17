@@ -474,12 +474,13 @@ def wait_for_split_load(backend, model_id, job_id, turn, client_gone=lambda: Fal
         pause(1)
 
 
-def openai_error(handler, message, code=400):
-    """Return an OpenAI error envelope while retaining Nodeyard's legacy ok field."""
+def openai_error(handler, message, code=400, err_code=None):
+    """Return an OpenAI error envelope while retaining Nodeyard's legacy ok field.
+    err_code is OpenAI's string code (e.g. context_length_exceeded): agents such as Hermes act on it."""
     status = code if isinstance(code, int) and 400 <= code <= 599 else 502
     kind = "invalid_request_error" if status < 500 else "server_error"
     text = str(message)
-    return handler._json({"error": {"message": text, "type": kind, "code": code}, "ok": False,
+    return handler._json({"error": {"message": text, "type": kind, "code": err_code or code}, "ok": False,
                           "nodeyard_error": text}, status)
 
 
@@ -984,7 +985,8 @@ def register(ctx, args):
                 n_ctx = int(body.get("ctx") or body.get("context_length") or split.get("ctx") or 8192) if (load_job or start_later) else int(split.get("ctx") or 8192)
                 fitted, fitted_tools, fitted_max, report = ctxfit.fit(payload["messages"], payload.get("tools"), n_ctx, payload.get("max_tokens") or 0)
             except (TypeError, ValueError) as e:
-                return openai_error(h, str(e), 400)
+                # the standard code makes agents compress their history and retry instead of giving up
+                return openai_error(h, str(e), 400, "context_length_exceeded")
             payload["messages"] = fitted
             if fitted_tools is not None and "tools" in payload:
                 payload["tools"] = fitted_tools
