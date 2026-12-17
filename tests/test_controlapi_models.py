@@ -104,6 +104,12 @@ class ControlAPIOpenAIModelsTests(unittest.TestCase):
         self.assertEqual(job_id, "load-job-1")
         self.assertEqual(backend.started, [("split-load", {})])
 
+    def test_display_id_is_the_file_name_even_when_the_alias_is_cut_short(self):
+        long = "Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated.i1-Q4_K_M"
+        self.assertEqual(controlapi.model_display_id("split", "split", "huihui-qwen3-coder-30b-a3b-instruct-abli", long + ".gguf"), long)
+        self.assertEqual(controlapi.model_display_id("split", "split", "my-alias", ""), "my-alias")
+        self.assertEqual(controlapi.model_display_id("split", "split", "split model", ""), "split")
+
     def test_resolve_model_id_maps_real_names_back_to_internal_targets(self):
         # What /v1/models advertises must route back when the client sends it in a chat request.
         backend = FakeBackend()
