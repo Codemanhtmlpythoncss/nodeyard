@@ -522,6 +522,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .chat-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .chat-item:hover { background: var(--panel2); color: var(--text); } .chat-item.on { background: linear-gradient(90deg, var(--glow), transparent); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
 .chat-item .x { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 17px; line-height: 1; padding: 0 4px; opacity: 0; } .chat-item:hover .x { opacity: 1; } .chat-item .x:hover { color: var(--bad); }
+.chat-item .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--good, #3fb950); flex: none; } .chat-item .x.un { font-size: 13px; } .chat-item .x.un:hover { color: var(--accent); }
 .chat-main { display: flex; flex-direction: column; padding: 0; overflow: hidden; min-width: 0; }
 .chat-head { display: flex; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); align-items: center; }
 .chat-head .select { min-width: 0; text-overflow: ellipsis; }

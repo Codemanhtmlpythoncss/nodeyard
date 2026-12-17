@@ -469,6 +469,12 @@ class Agents:
             pr.send({"type": "interrupt"})
         h._json({"ok": True})
 
+    def loaded(self, h):
+        """Chats of this user that still hold a running AI helper (each one keeps memory and a slot)."""
+        me = h._token() or "local"
+        with self.lock:
+            return sorted(cid for cid, pr in self.procs.items() if pr.owner == me and pr.alive)
+
     def reset(self, h, body):
         cid = str(body.get("chat") or "")[:64]
         owner = h._token() or "local"
@@ -556,6 +562,7 @@ def register(ctx, args):
         h._json({"ok": True, "plugins": ag.listing(h)})
 
     ctx.get_routes["/api/ai/plugins"] = plugins
+    ctx.get_routes["/api/ai/agent/loaded"] = lambda h, q: h._json({"ok": True, "chats": ag.loaded(h), "max": MAX_PROCS})
 
     def permissions(h, body):
         try:
