@@ -1,12 +1,10 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034 # globals here are read by other files
-# EXPERIMENTAL: one model too big for any single node, split across several
-# with llama.cpp RPC (ported unchanged in behaviour from k3s-manager 3.2).
-# Every generated token passes through every node over the network, so it
-# is slow over ethernet and every node must stay on while it runs.
+# EXPERIMENTAL: one model split across CPU memory and GPUs on one or more nodes.
+# Multi-node plans use llama.cpp RPC, so every token crosses the network.
 
-ny_cmd "ai split plan" ai_split_plan "AI" "Experimental: plan how one big model would be split across nodes" ai
-ny_cmd "ai split deploy" ai_split_deploy "AI" "Experimental: deploy one model split across several nodes" ai
+ny_cmd "ai split plan" ai_split_plan "AI" "Experimental: plan where one model's weights should run" ai
+ny_cmd "ai split deploy" ai_split_deploy "AI" "Experimental: deploy one model across CPU, GPU, and nodes" ai
 ny_cmd "ai split status" ai_split_status "AI" "Experimental: download/load progress of the split model" ai
 ny_cmd "ai split test" ai_split_test "AI" "Experimental: send the split model a prompt and time it" ai
 ny_cmd "ai gate install" ai_gate_install "AI" "Experimental: no API key needed from your own network (Tailscale, LAN); outside addresses still need it" ai
@@ -33,10 +31,9 @@ ai_split_plan_help() {
     cat <<'HELP'
 Usage: nodeyard ai split plan|deploy [options]
 
-EXPERIMENTAL. Runs ONE model whose weights don't fit on any single node by
-giving each node a share of its layers (llama.cpp RPC). Every token passes
-through every node over the network, so it is much slower than one big
-machine, and all the nodes must stay on.
+EXPERIMENTAL. Runs ONE model across CPU memory and GPUs on one or more nodes.
+Multi-node plans use llama.cpp RPC, so every token crosses the network and
+all participating nodes must stay on. A single-node plan avoids that RPC hop.
 
 Options:
   --model auto|owner/repo:file.gguf   Model (default: the biggest Qwen3.6-35B-A3B quant that fits)
@@ -100,16 +97,14 @@ HELP
 ai_gate_remove_help() { ai_gate_install_help; }
 ai_gate_status_help() { ai_gate_install_help; }
 
-# ---------- AI: one big model split across nodes (llama.cpp RPC) ----------
+# ---------- AI: one model split across CPU, GPU, and nodes ----------
 #
 # Unlike `ai deploy` (a full copy of a small model on every node, requests
-# load-balanced), `ai split` runs ONE model too big for any single node by
-# giving each node a share of its layers. Every node (including the main one)
-# runs llama.cpp's ggml-rpc-server holding its share; the main node also runs
-# llama-server, which drives the pipeline and serves a chat UI + OpenAI API.
-# Shares are sized from each node's live free memory, so no layer counts are
-# needed. The RPC servers are reachable only inside the cluster network, and a
-# NetworkPolicy only lets the main server talk to them (ggml RPC has no auth).
+# load-balanced), `ai split` runs ONE model across CPU memory and GPUs. A
+# single-node plan runs llama-server locally; multi-node plans give each node
+# a share of its layers through llama.cpp's ggml-rpc-server. Shares are sized
+# from each node's live free memory, so no layer counts are needed. RPC servers
+# are cluster-only, and a NetworkPolicy only lets the main server talk to them.
 
 SPLIT_NS="ai-split"
 SPLIT_GATE_DS="llama-gate"
@@ -936,8 +931,16 @@ YAML
 # split_manifest FILE -- writes the full set of Kubernetes objects
 split_manifest() {
     local out="$1" i n share mem_req mem_lim threads cache_arg rpc_list="" ts_list="" cache_key
+    local single_mode=1 main_load_args="" main_threads=2 main_annotations="" plan_shares=""
     local fetch_script main_fetch main_bin="${SPLIT_LLAMA_BUILD}" main_rt="" main_env="" main_image="ghcr.io/ggml-org/llama.cpp:server"
     cache_key="$(split_cache_key "$SPLIT_FILE")"
+    [[ "${NODEYARD_SPLIT_SINGLE:-1}" == 0 ]] && single_mode=0
+    for i in "${!PLAN_NAMES[@]}"; do
+        if ((i > 0)) && ((${PLAN_SHARE[i]:-0} > 0)); then
+            single_mode=0
+            break
+        fi
+    done
     fetch_script="$(
         cat <<FETCH
           set -e
@@ -999,7 +1002,8 @@ YAML
         else
             split_download_yaml "${PLAN_NAMES[0]}"
         fi
-        cat <<YAML
+        if (( ! single_mode )); then
+            cat <<YAML
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -1011,10 +1015,12 @@ spec:
   - from: [{podSelector: {matchLabels: {app: llama-main}}}]
     ports: [{port: 50052, protocol: TCP}]
 YAML
+        fi
 
         for i in "${!PLAN_NAMES[@]}"; do
             n="rpc-$(ny_k8s_name "${PLAN_NAMES[i]}")"
             share="${PLAN_SHARE[i]}"
+            ((single_mode)) && continue
             [[ "$share" -gt 0 ]] || continue # a main-only coordinator runs no RPC server
             cache_arg=', "-c"'
             if [[ "${#SPLIT_NO_CACHE[@]}" -gt 0 ]] && ny_in_list "${PLAN_NAMES[i]}" "${SPLIT_NO_CACHE[@]}"; then cache_arg=""; fi
@@ -1107,6 +1113,25 @@ YAML
             svc_type="ClusterIP"
             np_line=""
         fi
+        if ((single_mode)); then
+            main_threads="$(split_threads 0)"
+            if ((${PLAN_SHARE[0]:-0} > 0)); then
+                printf -v main_load_args '\n        - --fit\n        - "on"\n        - --fit-target\n        - "%s"' "$SPLIT_GPU_RESERVE"
+                plan_shares="${PLAN_NAMES[0]}=${PLAN_SHARE[0]}"
+            fi
+            if ((${PLAN_GPU_SHARE:-0} > 0)); then
+                if ((${PLAN_SHARE[0]:-0} == 0)); then
+                    main_load_args=$'\n        - -ngl\n        - "999"'
+                fi
+                plan_shares+="${plan_shares:+,}${PLAN_NAMES[0]} GPU=${PLAN_GPU_SHARE}"
+            fi
+            printf -v main_annotations ', nodeyard/mode: "single", nodeyard/shares: "%s"' "$plan_shares"
+        else
+            main_threads=2
+            if ((${PLAN_SHARE[0]:-0} == 0)); then main_threads="$(split_threads 0)"; fi
+            printf -v main_load_args '\n        - --rpc\n        - "%s"\n        - -ngl\n        - "999"\n        - -sm\n        - layer\n        - -ts\n        - "%s%s"' \
+                "$rpc_list" "$ts_list" "$(if ((${PLAN_GPU_SHARE:-0} > 0)); then printf ',%s' "$PLAN_GPU_SHARE"; fi)"
+        fi
         if [[ -n "$SPLIT_API_KEY" ]]; then
             cat <<YAML
 ---
@@ -1123,7 +1148,7 @@ kind: Deployment
 metadata:
   name: llama-main
   namespace: ${SPLIT_NS}
-  annotations: {nodeyard/repo: "${SPLIT_REPO}", nodeyard/file: "${SPLIT_FILE}", nodeyard/size: "${SPLIT_SIZE}"}
+  annotations: {nodeyard/repo: "${SPLIT_REPO}", nodeyard/file: "${SPLIT_FILE}", nodeyard/size: "${SPLIT_SIZE}"${main_annotations}}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -1159,15 +1184,7 @@ ${main_fetch}
         - --load-mode
         - dio
         - --alias
-        - "${SPLIT_ALIAS}"
-        - --rpc
-        - "${rpc_list}"
-        - -ngl
-        - "999"
-        - -sm
-        - layer
-        - -ts
-        - "${ts_list}$([[ "${PLAN_GPU_SHARE:-0}" -gt 0 ]] && printf ',%s' "$PLAN_GPU_SHARE" || true)"
+        - "${SPLIT_ALIAS}"${main_load_args}
         - -c
         - "${SPLIT_CTX}"
         # micro-batch: smaller keeps the compute buffer bounded (the Betelgeuse
@@ -1177,7 +1194,7 @@ ${main_fetch}
         - -np
         - "1"
         - -t
-        - "2"
+        - "${main_threads}"
         - -cram
         - "$(split_cram)"${kv_args}${moe_args}
         # reuse the conversation's cached tokens when its start shifts (a trimmed chat history, an agent's moving
@@ -1574,16 +1591,27 @@ split_apply() {
     return 0
 }
 
-# split_load_progress -- while the model loads: how much of each node's share has
-# arrived (each RPC server's memory grows towards its share as the weights come in)
+# split_load_progress -- while the model loads: how much of each share has arrived
+# (the main server's or an RPC server's memory grows as CPU weights come in)
 split_load_progress() {
-    local phase args shares rpcs tops
+    local phase args shares rpcs tops plan mode deploy_json share_count rpc_count has_gpu=0
     phase="$(kctl -n "$SPLIT_NS" get pods -l app=llama-main -o jsonpath='{.items[0].status.phase} {.items[0].status.containerStatuses[0].ready}' 2>/dev/null || true)"
     [[ "$phase" == "Running false" ]] || return 0
-    args="$(kctl -n "$SPLIT_NS" get deploy llama-main -o json 2>/dev/null | jq -r '.spec.template.spec.containers[0].args as $a | ($a | index("-ts")) as $t | ($a | index("--rpc")) as $r | "\($a[$t+1])|\($a[$r+1])"' 2>/dev/null || true)"
-    shares="${args%%|*}"
-    rpcs="${args#*|}"
-    [[ -n "$shares" && -n "$rpcs" ]] || return 0
+    deploy_json="$(kctl -n "$SPLIT_NS" get deploy llama-main -o json 2>/dev/null || true)"
+    [[ -n "$deploy_json" ]] || return 0
+    mode="$(jq -r '.metadata.annotations["nodeyard/mode"] // ""' <<<"$deploy_json" 2>/dev/null || true)"
+    if [[ "$mode" == single ]]; then
+        plan="$(jq -r '.metadata.annotations["nodeyard/shares"] // ""' <<<"$deploy_json" 2>/dev/null || true)"
+        [[ -n "$plan" ]] || return 0
+        shares=""
+        rpcs=""
+    else
+        args="$(jq -r '.spec.template.spec.containers[0].args as $a | ($a | index("-ts")) as $t | ($a | index("--rpc")) as $r | "\($a[$t+1])|\($a[$r+1])"' <<<"$deploy_json" 2>/dev/null || true)"
+        shares="${args%%|*}"
+        rpcs="${args#*|}"
+        [[ -n "$shares" && -n "$rpcs" ]] || return 0
+        plan=""
+    fi
     tops="$(kctl -n "$SPLIT_NS" top pods --no-headers 2>/dev/null || true)"
     local started now main
     started="$(kctl -n "$SPLIT_NS" get pods -l app=llama-main -o jsonpath='{.items[0].status.containerStatuses[0].state.running.startedAt}' 2>/dev/null || true)"
@@ -1591,7 +1619,14 @@ split_load_progress() {
     # A GPU share: the main server reads with direct I/O (its memory doesn't show
     # the file), so ask the main node's agent how much video memory is in use.
     local vram=0 ip tok
-    if (($(tr ',' '\n' <<<"$shares" | grep -c .) > $(tr ',' '\n' <<<"$rpcs" | grep -c .))) && [[ -n "$main" ]]; then
+    if [[ "$mode" == single ]]; then
+        [[ "$plan" == *" GPU="* ]] && has_gpu=1
+    else
+        share_count="$(tr ',' '\n' <<<"$shares" | grep -c .)"
+        rpc_count="$(tr ',' '\n' <<<"$rpcs" | grep -c .)"
+        ((share_count > rpc_count)) && has_gpu=1
+    fi
+    if ((has_gpu)) && [[ -n "$main" ]]; then
         ip="$(kctl get node "$main" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
         tok="$(ny_secret_get "$DASH_AGENT_TOKEN" 2>/dev/null || true)"
         if [[ -n "$ip" && -n "$tok" ]]; then
@@ -1603,10 +1638,27 @@ split_load_progress() {
     started="$(date -d "$started" +%s 2>/dev/null || echo 0)"
     now="$(date +%s)"
     # (a share after the RPC servers' is the main node's GPU: llama.cpp's device order)
-    awk -v shares="$shares" -v rpcs="$rpcs" -v main="$main" -v vram="$vram" -v el=$((started > 0 ? now - started : 0)) '
+    awk -v shares="$shares" -v rpcs="$rpcs" -v plan="$plan" -v single="$mode" -v main="$main" -v vram="$vram" -v el=$((started > 0 ? now - started : 0)) '
         { m = $3; v = m + 0; if (m ~ /Gi$/) v *= 1024; else if (m ~ /Ki$/) v /= 1024; mem[$1] = v }
         END {
-            n = split(shares, s, ","); nr = split(rpcs, r, ",")
+            nr = split(rpcs, r, ",")
+            if (single == "single") {
+                n = split(plan, item, ",")
+                for (i = 1; i <= n; i++) {
+                    eq = index(item[i], "="); node = substr(item[i], 1, eq - 1); s[i] = substr(item[i], eq + 1)
+                    gpu = (node ~ / GPU$/)
+                    if (gpu) { sub(/ GPU$/, "", node); got = vram - 64 }
+                    else {
+                        got = 0
+                        for (p in mem) if (index(p, "llama-main-") == 1) got = mem[p] - 48
+                    }
+                    if (got < 0) got = 0; if (got > s[i] || got >= 0.93 * s[i]) got = s[i]
+                    all += got; tot += s[i]
+                    label = node (gpu ? " GPU" : "")
+                    line = line sprintf("%s %.1f/%.1f GiB  ", label, got / 1024, s[i] / 1024)
+                }
+            } else {
+                n = split(shares, s, ",")
             for (i = 1; i <= n; i++) {
                 got = 0
                 if (i > nr) {
@@ -1618,6 +1670,7 @@ split_load_progress() {
                 }
                 if (got < 0) got = 0; if (got > s[i] || got >= 0.93 * s[i]) got = s[i]
                 all += got; tot += s[i]; line = line sprintf("%s %.1f/%.1f GiB  ", node, got / 1024, s[i] / 1024)
+            }
             }
             if (tot > 0) {
                 pct = 100 * all / tot
