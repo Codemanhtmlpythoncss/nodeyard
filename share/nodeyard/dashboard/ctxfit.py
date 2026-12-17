@@ -69,7 +69,7 @@ def lean_tools(tools, desc=160, param=80):
     """Tool schemas with short descriptions. Deterministic, so the prompt prefix stays the same between requests."""
     out = []
     for t in tools or []:
-        t = copy.deepcopy(t)
+        t = _ordered_json(copy.deepcopy(t))
         fn = t.get("function") or {}
         d = fn.get("description")
         if isinstance(d, str) and len(d) > desc:
@@ -81,6 +81,15 @@ def lean_tools(tools, desc=160, param=80):
         _lean_schema(fn.get("parameters"), param)
         out.append(t)
     return out
+
+
+def _ordered_json(value):
+    """Return JSON data with object keys in a stable order."""
+    if isinstance(value, dict):
+        return {key: _ordered_json(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_ordered_json(item) for item in value]
+    return value
 
 
 def _lean_schema(schema, limit):
@@ -130,7 +139,7 @@ def fit(messages, tools, n_ctx, max_tokens):
     if tools:
         tools = lean_tools(tools)
         report["tools"] = "short"
-        if total(messages, tools) > room and tokens(tools) > room // 3:
+        if tokens(tools) > room // 3:
             tools = lean_tools(tools, desc=80, param=0)
             report["tools"] = "minimal"
 
@@ -152,10 +161,18 @@ def fit(messages, tools, n_ctx, max_tokens):
         groups = _turns(messages, head)
         first = groups[:1] if groups and groups[0][0].get("role") == "user" else []
         middle = groups[len(first):]
-        target = int(room * FILL)
+        need = total(messages, tools) - room
+        chunk = max(1, int(room * (1 - FILL)))
+        want = ((need + chunk - 1) // chunk) * chunk
         dropped = 0
-        while len(middle) > 1 and total(messages[:head] + sum(first + middle, []), tools) > target:
-            dropped += len(middle.pop(0))
+        drop_turns = 0
+        dropped_tokens = 0
+        while drop_turns < len(middle) - 1 and dropped_tokens < want:
+            turn = middle[drop_turns]
+            dropped_tokens += sum(msg_tokens(m) for m in turn)
+            dropped += len(turn)
+            drop_turns += 1
+        middle = middle[drop_turns:]
         if dropped:
             sys_msgs = [dict(m) for m in messages[:head]]
             note = NOTE % dropped

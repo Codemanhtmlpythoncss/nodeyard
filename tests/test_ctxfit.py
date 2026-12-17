@@ -56,6 +56,46 @@ class FitTests(unittest.TestCase):
         out2 = ctxfit.fit(msgs + [{"role": "assistant", "content": "b"}, {"role": "user", "content": "more"}], None, 8192, 512)[0]
         self.assertEqual(out1[:4], out2[:4])
 
+    def test_growing_conversation_keeps_a_stable_cut_and_tools(self):
+        tools = [{"type": "function", "function": {"name": "tool_%d" % i,
+                 "description": "Does tool_%d. " % i + "d" * 70,
+                 "parameters": {"type": "object", "properties": {"value": {"type": "string"}}}}}
+                 for i in range(20)]
+        prefixes, tool_json = [], []
+        room = 8192 - max(ctxfit.MIN_REPLY, min(4096, 8192 // 4)) - 64
+
+        for turn_count in range(30, 37):
+            msgs = [{"role": "system", "content": "Stable system prompt."}]
+            for i in range(turn_count):
+                msgs.extend([
+                    {"role": "user", "content": "Question %d: " % i + "u" * 425},
+                    {"role": "assistant", "content": "Answer %d: " % i + "a" * 425},
+                ])
+
+            out, lean, _, report = ctxfit.fit(msgs, tools, 8192, 4096)
+            self.assertGreater(report.get("dropped", 0), 0)
+            self.assertLessEqual(sum(ctxfit.msg_tokens(m) for m in out) + ctxfit.tokens(lean) + 16, room)
+            prefixes.append((out[0]["content"], out[3:5]))
+            tool_json.append(json.dumps(lean, ensure_ascii=False, separators=(",", ":")))
+
+        self.assertTrue(any(prefixes[i] == prefixes[i + 1] == prefixes[i + 2] == prefixes[i + 3]
+                            for i in range(len(prefixes) - 3)))
+        self.assertEqual(len(set(tool_json)), 1)
+
+    def test_lean_tools_json_has_canonical_key_order(self):
+        original = tool("ordered", desc_len=10)
+
+        def reversed_keys(value):
+            if isinstance(value, dict):
+                return {key: reversed_keys(value[key]) for key in reversed(list(value))}
+            if isinstance(value, list):
+                return [reversed_keys(item) for item in value]
+            return value
+
+        reversed_tool = reversed_keys(original)
+        self.assertEqual(json.dumps(ctxfit.lean_tools([original]), separators=(",", ":")),
+                         json.dumps(ctxfit.lean_tools([reversed_tool]), separators=(",", ":")))
+
     def test_too_big_system_prompt_is_cut_or_refused_clearly(self):
         msgs = [{"role": "system", "content": "z" * 200000}, {"role": "user", "content": "hi"}]
         out, _, _, report = ctxfit.fit(msgs, None, 4096, 256)
