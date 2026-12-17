@@ -1002,6 +1002,8 @@ def register(ctx, args):
         # model's own failures arrive as an error event in the stream. These clients don't resume, so when one goes
         # away the model is stopped straight away (it used to be, and nothing would read the rest).
         turn = turns.Turn(secrets.token_hex(8), "api", "api")
+        turn.ping = json.dumps({"id": "chatcmpl-" + turn.id, "object": "chat.completion.chunk", "created": int(time.time()),
+                                "model": requested_model, "choices": [{"index": 0, "delta": {}, "finish_reason": None}]}).encode("utf-8")
         box = {}
 
         def work():
