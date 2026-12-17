@@ -840,8 +840,8 @@
     const paint = () => { raf = 0; paintLast(); };
     try {
       for await (const ev of followTurn(Object.assign({}, topts, { signal: ctrl.signal, onState: turnState(msg, () => { if (!raf) raf = requestAnimationFrame(paint); }) }))) {
-        if (ev.type === "text") { if (ev.delta) queue.end(); msg.content += ev.delta; liveRead(msg); }
-        else if (ev.type === "thinking") { if (ev.delta) queue.end(); msg.thinking += ev.delta; }
+        if (ev.type === "text") { if (ev.delta) { queue.end(); liveTok(1); } msg.content += ev.delta; liveRead(msg); }
+        else if (ev.type === "thinking") { if (ev.delta) { queue.end(); liveTok(1); } msg.thinking += ev.delta; }
         else if (ev.type === "tool_use") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary, status: "running" });
         else if (ev.type === "remote_tool") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary || "", bridgeName: ev.bridge_name || "", status: "running" });
         else if (ev.type === "tool_result") { const x = msg.tools.find((k) => k.id === ev.id); if (x) { x.status = ev.ok ? "ok" : "bad"; x.result = ev.summary; x.text = (ev.text || "").slice(0, 2500); x.diff = ev.diff ? ev.diff.lines.slice(0, 40) : null; } }
@@ -1071,6 +1071,19 @@
     refreshChat(true);
     const ta = $("#prompt"); if (ta) ta.focus();
   }
+  // Live speed of the answer being written, for the line under the box: tokens in the last few seconds.
+  function liveTok(n) { const st = A.stream; if (!st || !n) return; st.tok = (st.tok || 0) + n; if (!st.hist) st.hist = [[performance.now(), 0]]; }
+  function liveTpsText(c) {
+    const st = A.stream; if (!st || !c || st.chat !== c.id || !st.hist) return "";
+    const now = performance.now(); st.hist.push([now, st.tok]);
+    while (st.hist.length > 2 && now - st.hist[1][0] >= 3000) st.hist.shift();   // keep about the last 3 s
+    const [t0, n0] = st.hist[0], dt = (now - t0) / 1000;
+    return dt >= 0.5 ? " · " + ((st.tok - n0) / dt).toFixed(1) + " tokens/s now" : "";
+  }
+  setInterval(() => {
+    const el = $("[data-live-tps]"); if (!el || document.hidden) return;
+    const txt = liveTpsText(curChat()); if (el.textContent !== txt) el.textContent = txt;
+  }, 1000);
   function refreshChat(force) {
     if (!$("#thread")) return;
     renderChatList();
@@ -1102,7 +1115,7 @@
       A.wanted && (!findTarget("split") || findTarget("split").ready === false || (S.d.ai.split && S.d.ai.split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
     setHTML($("#chat-note"), loadNote ? loadNote : queuedAt ? html`The model is answering another chat — yours is next. Waiting ${Math.floor((Date.now() - queuedAt) / 1000)} s` : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
       A.compressing && c && A.compressing === c.id ? html`Compressing the earlier messages… <button class="btn small" type="button" data-ai="stop-compress">Stop</button>` : A.searching && c && A.searching === c.id ? html`Searching the web…` :
-      cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}` : "");
+      cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}<span data-live-tps>${liveTpsText(c)}</span>` : "");
   }
   // Send turns into Stop while an answer is coming, wherever you are (another chat, back from another page),
   // and Stop always works: it ends the request and tells the model to stop working on it.
@@ -1683,7 +1696,7 @@
         if (d && (d.content || d.reasoning_content)) {
           queue.end();
           if (!first) first = performance.now();
-          chunks++;
+          chunks++; liveTok(1);
           if (d.content) { msg.content += d.content; liveRead(msg); }
           if (d.reasoning_content) msg.thinking += d.reasoning_content;
           if (!raf) raf = requestAnimationFrame(paint);
