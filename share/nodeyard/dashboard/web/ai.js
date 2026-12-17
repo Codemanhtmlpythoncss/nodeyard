@@ -1074,7 +1074,12 @@
   // Live speed of the answer being written, for the line under the box: tokens in the last few seconds.
   function liveTok(n) { const st = A.stream; if (!st || !n) return; st.tok = (st.tok || 0) + n; if (!st.hist) st.hist = [[performance.now(), 0]]; }
   function liveTpsText(c) {
-    const st = A.stream; if (!st || !c || st.chat !== c.id || !st.hist) return "";
+    const st = A.stream; if (!c) return "";
+    if (!st || st.chat !== c.id || !st.hist) {   // nothing being written: the last answer's speed
+      const last = [...c.messages].reverse().find((m) => m.role === "assistant" && m.meta && /tokens\/s/.test(m.meta));
+      const m = last && last.meta.match(/([\d.]+) tokens\/s/);
+      return st && st.chat === c.id ? " · waiting for the first token" : m ? " · last answer " + m[1] + " tokens/s" : "";
+    }
     const now = performance.now(); st.hist.push([now, st.tok]);
     while (st.hist.length > 2 && now - st.hist[1][0] >= 3000) st.hist.shift();   // keep about the last 3 s
     const [t0, n0] = st.hist[0], dt = (now - t0) / 1000;
