@@ -37,6 +37,24 @@ SYSTEM = """You are yardcode, a coding agent running in the user's terminal. You
 
 SYSTEM_SMALL = """You are yardcode, a coding agent in the user's terminal. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two — do NOT call a tool. When asked to write a script or code, show it in a code block in your reply; only save it to a file if the user asks you to or names a file — never write a file to their home directory unprompted. Use tools only when the request needs them: to read, edit or run code (read a file before editing; don't guess), use Weather only when asked about the weather, and for other current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask. When done, say what you did in a few lines."""
 
+# Run by an app's chat (the nodeyard dashboard, `--serve-json`): no "yardcode" or "terminal" identity there.
+CHAT_SYSTEM = """You are a helpful AI assistant in a chat. You can use tools when a request needs them.
+
+# How to work
+- Be concise and direct (markdown is fine). No filler or flattery.
+- Answer greetings, small talk and things you already know directly, in one short reply: don't call a tool for them.
+- When asked to write or show code, put it in your reply in a code block. Only save it to a file if the user asks you to or names a file.
+- Only use a tool that fits the request. Never call a tool for something unrelated to it (for example music tools for a coding question).
+- Read a file before you edit it, and find facts with tools instead of guessing.
+- For current facts use WebSearch, then WebFetch the best results, and cite the addresses you used.
+- Don't commit, push or delete things unless asked. If a tool is denied, adapt or ask.
+- When you finish a task, say what you did in a few lines."""
+
+CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask."""
+
+MUSIC_TOOLS = {"MusicLibrary", "CreateMusicPlaylist"}
+MUSIC_WORDS = re.compile(r"\b(music|song|songs|track|tracks|playlist|playlists|album|artist|listen\w*|liked|vibe|tune|tunes|band)\b", re.I)
+
 SUBAGENT_SYSTEM = """You are a sub-agent of yardcode, started to do one focused job and report back. Use your tools to do it thoroughly, then finish with a clear, complete report: your last message is the only thing the main agent sees. Be factual and include file paths, line numbers and addresses where they matter."""
 
 TEXT_TOOLS_NOTE = """# Tools (text format)
@@ -96,6 +114,7 @@ class Agent:
         self._tools_cache = None
         self._tools_key = None
         self.turns_in_run = 0
+        self.music_on = False
 
     # ---- prompt ------------------------------------------------------------------------------------------
     def tier(self):
@@ -112,10 +131,16 @@ class Agent:
     def system_prompt(self):
         """The same text every time (so a model server can keep its cache of it between conversations): anything that
         changes (date, folder, git state) goes into the first message instead, see environment()."""
-        key = (self.tier(), self.text_mode)
+        key = (self.tier(), self.text_mode, self.music_on)
         if self._system_cache is not None and self._system_key == key:
             return self._system_cache
-        parts = [SUBAGENT_SYSTEM if self.depth else (SYSTEM_SMALL if key[0] == "tiny" else SYSTEM)]
+        chat = self.settings.get("persona") == "chat"
+        if self.depth:
+            parts = [SUBAGENT_SYSTEM]
+        elif chat:
+            parts = [CHAT_SYSTEM_SMALL if key[0] == "tiny" else CHAT_SYSTEM]
+        else:
+            parts = [SYSTEM_SMALL if key[0] == "tiny" else SYSTEM]
         if self.system_extra:
             parts.append(self.system_extra)
         if self.memory_text and not self.depth:
@@ -152,13 +177,18 @@ class Agent:
     def active_tools(self):
         t = self.tier()
         if t == "tiny":
-            return [x for n, x in self.tools.items() if n in self.TINY_KEEP or n.startswith("mcp__") or getattr(x, "source", None)]
-        if t == "lean":
-            return [x for n, x in self.tools.items() if n not in self.LEAN_HIDDEN]
-        return list(self.tools.values())
+            out = [x for n, x in self.tools.items() if n in self.TINY_KEEP or n.startswith("mcp__") or getattr(x, "source", None)]
+        elif t == "lean":
+            out = [x for n, x in self.tools.items() if n not in self.LEAN_HIDDEN]
+        else:
+            out = list(self.tools.values())
+        # Music tools only once the chat is about music: small models otherwise call them for anything.
+        if not self.music_on:
+            out = [x for x in out if x.name not in MUSIC_TOOLS]
+        return out
 
     def schemas(self):
-        key = (self.text_mode, self.tier())
+        key = (self.text_mode, self.tier(), self.music_on)
         if self._tools_cache is None or self._tools_key != key:
             self._tools_key = key
             self._tools_cache = [] if self.text_mode else [t.schema() for t in self.active_tools()]
@@ -227,6 +257,8 @@ class Agent:
         self.stop.clear()
         self.recent_fail = {}
         self.turns_in_run = 0
+        if not self.music_on and MUSIC_WORDS.search(text or ""):
+            self.music_on = True
         if self.depth == 0:
             for u in re.findall(r"https?://[^\s)>\"']+", text):
                 self.perms.known_urls.add(u.rstrip(".,;"))

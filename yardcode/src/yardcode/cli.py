@@ -96,6 +96,8 @@ def overrides_from(a):
         o["max_tokens"] = 0 if str(a.max_tokens).lower() in ("none", "no", "0", "unlimited") else int(a.max_tokens)
     if a.add_dir:
         o["additional_dirs"] = a.add_dir
+    if a.serve_json:   # an app's chat: plain assistant, not "yardcode in your terminal"
+        o["persona"] = "chat"
     if a.system_prompt:
         o["system_prompt_extra"] = a.system_prompt
     if a.append_system_prompt:
