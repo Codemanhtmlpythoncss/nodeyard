@@ -13,7 +13,7 @@
     blocks: {}, wanted: (() => { try { return JSON.parse(store.get("ai.wanted", "") || "null"); } catch (e) { return null; } })(), loadingModel: null,
     tab: store.get("ai.tab", "chat"), targets: null, targetsAt: 0, ollama: null, ollamaAt: 0, disk: null, diskAt: 0, diskErr: "", chats: [], cur: null, stream: null,
     search: { q: "", sort: "downloads", results: null, loading: false, error: "", files: {}, open: "" }, key: "", useKey: false, locked: false,
-    attach: [],
+    attach: [], bridge: null, bridgePair: null, bridgeLoading: false, bridgeTimer: null,
   };
   const DEFAULT_CHAT_SETTINGS = { system: "", temperature: 0.7, max_tokens: 1024, compress: "auto", web: false, skills_auto: true, autofix: false, files: "ask", context_length: 8192, context_max: false };
   function chatDefaults() {
@@ -290,12 +290,12 @@
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'))).join("");
   const RUNNABLE = { python: "python", py: "python", python3: "python", bash: "bash", sh: "bash", shell: "bash", zsh: "bash", javascript: "node", js: "node", node: "node" };
   const runOut = (r) => r.running ? '<div class="runout running"><span class="spin small"></span> Running…</div>' :
-    '<div class="runout ' + (r.rc === 0 ? "ok" : "bad") + '"><div class="runhead"><b>' + (r.rc === 0 ? "✓ ran" : r.failed ? "✗ couldn't run" : "✗ failed (exit " + r.rc + ")") + "</b>" + (r.secs != null ? ' <span class="faint">' + r.secs + " s</span>" : "") +
+    '<div class="runout ' + (r.rc === 0 ? "ok" : "bad") + '"><div class="runhead"><b>' + (r.rc === 0 ? "✓ ran" : r.failed ? "✗ couldn't run" : "✗ failed (exit " + r.rc + ")") + "</b>" + (r.browser ? ' <span class="faint">in this browser</span>' : "") + (r.secs != null ? ' <span class="faint">' + r.secs + " s</span>" : "") +
     '<span class="grow"></span><button class="btn small ' + (r.rc === 0 ? "" : "primary") + '" data-ai="fix-code">' + (r.rc === 0 ? "Tell the AI the result" : "Ask the AI to fix it") + '</button></div><pre>' + esc(r.out || "(no output)") + "</pre></div>";
   const codeBlock = (lang, text, mi, bi) => {
     const run = RUNNABLE[(lang || "").toLowerCase()], c = curChat(), m = c && mi != null && mi >= 0 ? c.messages[mi] : null, r = m && m.runs && m.runs[bi];
     if (m && mi >= 0) { (A.blocks[mi] = A.blocks[mi] || [])[bi] = { lang: run || "", code: text }; }
-    return '<div class="code" data-mi="' + mi + '" data-bi="' + bi + '" data-lang="' + esc(run || "") + '"><div class="code-head"><span>' + esc(lang || "text") + "</span><span>" + (run && mi != null && mi >= 0 ? '<button class="btn small primary" data-ai="run-code" title="Run it on the server and see what happens">▶ Run</button> ' : "") +
+    return '<div class="code" data-mi="' + mi + '" data-bi="' + bi + '" data-lang="' + esc(run || "") + '"><div class="code-head"><span>' + esc(lang || "text") + "</span><span>" + (run && mi != null && mi >= 0 ? '<button class="btn small primary" data-ai="run-code" title="Run it on your computer and see what happens">▶ Run</button> ' : "") +
       '<button class="btn small" data-ai="copy-code">Copy</button> <button class="btn small" data-ai="dl-code">Download</button></span></div><pre><code>' + esc(text) + "</code></pre>" +
       (run && mi != null && mi >= 0 ? '<label class="run-stdin"><span class="faint small">Input the program will read — one answer per line, if it asks for any (leave empty if it needs none):</span><textarea class="input small" data-ai-stdin rows="2" spellcheck="false" placeholder="e.g. for a rock-paper-scissors loop:&#10;rock&#10;quit">' + esc((r && r.stdin) || "") + "</textarea></label>" : "") +
       (r ? runOut(r) : "") + "</div>";
@@ -461,6 +461,8 @@
         <label class="model-pick"><span>AI model</span><select class="select" id="ai-model" aria-label="AI model: pick the one that runs on your cluster"><option>Loading…</option></select></label><span class="grow"></span><span id="ai-status"></span></div><div id="ai-pane"></div>`);
       loadTargets(true);
       loadDisk();
+      loadBridge(true);
+      if (!A.bridgeTimer) A.bridgeTimer = setInterval(() => { if (S.view === "ai") loadBridge(true); }, 10000);
       selectTab(A.tab);
     },
     update() { loadRemoteChats(); loadTargets(); if (A.tab === "models" || A.tab === "search") { loadOllama(); loadDisk(); } maybeOpenConsoleOnReady(); refreshTab(); },
@@ -490,7 +492,7 @@
     else if (t === "search") { loadDisk(); loadOllama(); }
     else if (t === "research") loadResearchList();
     else if (t === "recommended") { loadRecommended(); loadOllama(); }
-    else if (t === "permissions") loadPerms(true);
+    else if (t === "permissions") { loadPerms(true); loadBridge(true); }
   }
   function refreshTab() {
     if (S.view !== "ai" || !$("#ai-pane")) return;
@@ -740,13 +742,16 @@
   const pluginList = (c) => {
     if (!A.plugins) { fetch("/api/ai/plugins", { cache: "no-store" }).then((r) => r.json()).then((j) => { A.plugins = j.plugins || []; const el = $("#plugin-list"); if (el) setHTML(el, pluginList(curChat() || c)); }).catch(() => {}); return html`<span class="muted small">Loading…</span>`; }
     const automatic = c.skills_auto !== false;
-    return raw(A.plugins.map((p) => '<label class="check plug"><input type="checkbox" id="cp-' + esc(p.id) + '"' + (!automatic && (c.plugins || []).includes(p.id) ? " checked" : "") + (p.available && !automatic ? "" : " disabled") + '> <span><b>' + esc(p.label) + "</b>: " + esc(p.desc) +
-      (p.available ? "" : ' <span class="faint">(' + esc(p.why) + ")</span>") + "</span></label>").join(""));
+    return raw(A.plugins.map((p) => {
+      const needsBridge = p.code && !p.available && /^connect your computer/i.test(p.why || "");
+      return '<label class="check plug"><input type="checkbox" id="cp-' + esc(p.id) + '"' + (!automatic && (c.plugins || []).includes(p.id) ? " checked" : "") + ((p.available || needsBridge) && !automatic ? "" : " disabled") + '> <span><b>' + esc(p.label) + "</b>: " + esc(p.desc) +
+        (p.available ? "" : ' <span class="faint">(' + esc(needsBridge ? "Connect your computer first" : p.why) + ")</span>") + "</span></label>";
+    }).join(""));
   };
   const toolsHTML = (m) => {
     if (!m.agent) return "";
     const todo = m.todos && m.todos.length ? '<div class="toolcard todo"><b>Tasks</b>' + m.todos.map((x) => '<div class="' + esc(x.status) + '">' + (x.status === "completed" ? "☒ " : x.status === "in_progress" ? "◐ " : "☐ ") + esc(x.content) + "</div>").join("") + "</div>" : "";
-    const cards = (m.tools || []).map((x) => '<details class="toolcard ' + (x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b> <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span><span class="tres">' + esc(x.result || (x.status === "running" ? "running…" : "")) + "</span></summary>" +
+    const cards = (m.tools || []).map((x) => '<details class="toolcard ' + (x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b> <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (x.status === "running" ? "running…" : "")) + "</span></summary>" +
       (x.text ? "<pre>" + esc(x.text) + "</pre>" : "") + (x.diff ? "<pre>" + esc(x.diff.join("\n")) + "</pre>" : "") + "</details>").join("");
     const p = m.perm, perm = p ? '<div class="permcard"><b>' + esc(p.tool) + "</b>: " + esc(p.reason || "needs your OK") + (p.risk ? '<div class="err">This ' + esc(p.risk) + ".</div>" : "") + (p.command ? "<pre>" + esc(p.command) + "</pre>" : "") + (p.target ? '<div class="mono small">' + esc(p.target) + "</div>" : "") +
       (p.diff ? "<pre>" + esc(p.diff.lines.join("\n")) + "</pre>" : "") + '<div class="row" style="gap:8px;margin-top:8px"><button class="btn primary small" data-ai="agent-allow">Allow</button>' + (p.suggest ? '<button class="btn small" data-ai="agent-always">Allow for this chat</button>' : "") + '<button class="btn small danger" data-ai="agent-deny">Deny</button></div></div>' : "";
@@ -782,6 +787,7 @@
         if (ev.type === "text") { msg.content += ev.delta; liveRead(msg); }
         else if (ev.type === "thinking") msg.thinking += ev.delta;
         else if (ev.type === "tool_use") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary, status: "running" });
+        else if (ev.type === "remote_tool") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary || "", bridgeName: ev.bridge_name || "", status: "running" });
         else if (ev.type === "tool_result") { const x = msg.tools.find((k) => k.id === ev.id); if (x) { x.status = ev.ok ? "ok" : "bad"; x.result = ev.summary; x.text = (ev.text || "").slice(0, 2500); x.diff = ev.diff ? ev.diff.lines.slice(0, 40) : null; } }
         else if (ev.type === "permission") msg.perm = ev;
         else if (ev.type === "auto_allowed") msg.tools.push({ id: "auto-" + uid(), name: ev.tool, summary: ev.summary, status: "ok", result: "allowed automatically" });
@@ -815,12 +821,59 @@
     node.outerHTML = msgHTML(m, i, i === c.messages.length - 1);
     if (near) $("#thread").scrollTop = $("#thread").scrollHeight;
   }
+  function browserRunJS(code) {
+    return new Promise((resolve) => {
+      const start = performance.now();
+      const workerSource = [
+        "const logs = [];",
+        "function show(v) { if (typeof v === 'string') return v; try { return JSON.stringify(v); } catch (_) { return String(v); } }",
+        "const captured = {};",
+        "for (const level of ['log','info','warn','error','debug']) captured[level] = (...args) => { if (logs.length < 200) logs.push((level === 'log' ? '' : level + ': ') + args.map(show).join(' ').slice(0, 2000)); };",
+        "self.console = Object.freeze(captured);",
+        "self.onmessage = async (event) => { try { await (async function() {\n" + String(code) + "\n}).call(self); postMessage({rc:0, logs}); } catch (err) { postMessage({rc:1, logs, error:String(err && (err.stack || err.message) || err)}); } };",
+      ].join("\n");
+      let worker, url, ended = false;
+      const done = (result) => {
+        if (ended) return;
+        ended = true; clearTimeout(timer);
+        if (worker) worker.terminate();
+        if (url) URL.revokeObjectURL(url);
+        result.secs = +((performance.now() - start) / 1000).toFixed(1);
+        resolve(result);
+      };
+      const timer = setTimeout(() => done({ rc: -1, failed: true, out: "Browser run stopped after 10 seconds." }), 10000);
+      try {
+        url = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
+        worker = new Worker(url);
+        worker.onmessage = (event) => {
+          const data = event.data || {}, lines = Array.isArray(data.logs) ? data.logs : [];
+          if (data.error) lines.push(data.error);
+          done({ rc: Number(data.rc) || 0, out: lines.join("\n"), failed: data.rc !== 0 });
+        };
+        worker.onerror = (event) => done({ rc: 1, failed: true, out: event.message || "Browser code failed." });
+        worker.postMessage(String(code));
+      } catch (e) { done({ rc: 1, failed: true, out: e.message || "Couldn't start a browser worker." }); }
+    });
+  }
+  async function postRunCode(body) {
+    const response = await fetch("/api/ai/run-code", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json", "X-Nodeyard": "1" }, body: JSON.stringify(body) });
+    if (response.status === 401) location.href = "/login";
+    const result = await response.json();
+    result.http_status = response.status;
+    return result;
+  }
   async function runCode(c, mi, bi, lang, code, stdin) {
     const m = c.messages[mi]; if (!m) return null;
     stdin = stdin || "";
     m.runs = m.runs || {}; m.runs[bi] = { running: true, stdin }; repaintMsg(mi);
     let res;
-    try { const r = await postJSON("/api/ai/run-code", { lang, code, stdin }); res = r.ok ? { rc: r.rc, out: r.out, secs: r.seconds, lang, code, stdin } : { rc: -1, failed: true, out: r.error || "Couldn't run it.", lang, code, stdin }; }
+    try {
+      const r = await postRunCode({ lang, code, stdin, chat: c.id });
+      if (r.http_status === 409 && lang === "node") {
+        const local = await browserRunJS(code);
+        res = Object.assign(local, { lang, code, stdin, browser: true });
+      } else res = r.ok ? { rc: r.rc, out: r.out, secs: r.seconds, lang, code, stdin } : { rc: -1, failed: true, out: r.error || "Couldn't run it.", lang, code, stdin };
+    }
     catch (e) { res = { rc: -1, failed: true, out: "Couldn't reach the dashboard.", lang, code, stdin }; }
     m.runs[bi] = res; saveChats(); repaintMsg(mi);
     return res;
@@ -1435,7 +1488,7 @@
         <div class="plugins"><b>AI skills</b> <label class="check"><input type="checkbox" id="cs-auto-skills" ${c.skills_auto !== false ? raw("checked") : ""}> <span><b>Choose automatically</b>: the AI can use any available skill when it helps. File changes and code still ask before running.</span></label>
           <span class="muted small">Automatic mode sends the available skill list with each message and can add a little delay. Turn it off to select individual skills.</span>
           <div id="plugin-list">${pluginList(c)}</div></div>
-        <label class="check"><input type="checkbox" id="cs-autofix" ${c.autofix ? raw("checked") : ""}> <span><b>Run and fix code automatically</b>: runs the code the AI writes on the server (as your user) and sends errors back so it fixes them, up to 3 tries. Off by default and resets off each time you reload — code only runs when you turn this on or press ▶ Run.</span></label>
+        <label class="check"><input type="checkbox" id="cs-autofix" ${c.autofix ? raw("checked") : ""}> <span><b>Run and fix code automatically</b>: runs the code the AI writes on your computer and sends errors back so it fixes them, up to 3 tries. Off by default and resets off each time you reload — code only runs when you turn this on or press ▶ Run.</span></label>
         ${canSpeak() ? html`<div class="plugins"><b>Read aloud</b> <label class="check"><input type="checkbox" id="cs-voice-auto" ${VOICE.auto ? raw("checked") : ""}> <span><b>Read answers aloud</b> as they're written, sentence by sentence (this browser, every chat). Uses your computer's own voices; nothing is sent anywhere.</span></label>
           <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end"><label>Voice<select class="select" id="cs-voice">${raw(voiceOptions())}</select></label>
           <label>Speed<select class="select" id="cs-rate">${raw([0.8, 1, 1.15, 1.3, 1.5, 1.75, 2].map((r) => '<option value="' + r + '"' + (+VOICE.rate === r ? " selected" : "") + ">" + r + "×</option>").join(""))}</select></label>
@@ -1819,6 +1872,34 @@
   // What the chat's AI may do without asking (agentapi.py): ask first, auto-accept everyday actions, or anything.
   const PERM_LABEL = { ask: "Asks first", auto: "Auto-accept", all: "Allows everything" };
   A.perm = null; A.permLoading = false;
+  async function loadBridge(force) {
+    if (A.bridgeLoading || (!force && A.bridge)) return;
+    A.bridgeLoading = true;
+    let previous = A.bridge && A.bridge.connected;
+    try { A.bridge = await getJSON("/api/ai/bridge/status"); }
+    catch (e) { A.bridge = { ok: false, connected: false }; }
+    A.bridgeLoading = false;
+    if (previous !== A.bridge.connected) {
+      A.plugins = null;
+      const c = curChat(), list = $("#plugin-list");
+      if (list && c) setHTML(list, pluginList(c));
+    }
+    if (S.view === "ai" && A.tab === "permissions") renderPermissions();
+  }
+  function bridgePanel() {
+    const b = A.bridge || {}, pair = A.bridgePair && A.bridgePair.expires * 1000 > Date.now() ? A.bridgePair : null;
+    if (A.bridgePair && !pair) A.bridgePair = null;
+    const connected = b.connected ? "Connected: " + (b.name || "Computer") + " - " + (b.folder || "folder unknown") + ", last seen " + new Date(b.last_seen * 1000).toLocaleTimeString() : A.bridgeLoading ? "Checking connection…" : "Not connected";
+    const command = pair ? "python3 nodeyard-bridge.py --url " + location.origin + " --code " + pair.code + " --folder ~/nodeyard-work" : "";
+    return html`<div class="card ai-bridge"><h3 style="margin:0">Your computer</h3>
+      <p class="muted small mt" id="bridge-status">${connected}</p>
+      <div class="row wrap mt" style="gap:8px"><button class="btn primary small" data-ai="bridge-pair">Pair this computer</button>
+        <a class="btn small" href="/api/ai/bridge/script" download="nodeyard-bridge.py">Download nodeyard-bridge.py</a>
+        <button class="btn danger small" data-ai="bridge-forget">Forget</button></div>
+      ${pair ? html`<div class="bridge-pairing mt"><div>Pairing code <b class="mono">${pair.code}</b> <span class="faint small">Expires ${new Date(pair.expires * 1000).toLocaleTimeString()}</span></div>
+        <div class="row mt bridge-command"><input class="input mono" id="bridge-command" readonly value="${command}" aria-label="Pairing command"><button class="btn small" data-ai="bridge-copy">Copy</button></div>
+        <p class="faint small">Run this on the computer you want the AI to use.</p></div>` : ""}</div>`;
+  }
   async function loadPerms(force) {
     if (A.permLoading || (A.perm && !force)) return;
     A.permLoading = true;
@@ -1841,8 +1922,8 @@
   }
   async function setPerm(mode) {
     if (mode === "all") {
-      const ok = await dialog("Let the AI do anything?", html`<p style="margin-top:0">It will run any command and change any file ${A.perm && A.perm.user ? html`as <b>${A.perm.user}</b>` : "as the terminal user"} without asking first, including deleting things. Only your deny rules stop it.</p>
-        <p class="muted small">It never runs as root, and only over Tailscale or your own network. You can switch back here at any time.</p>`, "Allow everything");
+      const ok = await dialog("Let the AI do anything?", html`<p style="margin-top:0">It will run any command and change any file on your computer without asking first, including deleting things. Only your deny rules stop it.</p>
+        <p class="muted small">You can switch back here at any time.</p>`, "Allow everything");
       if (!ok) { renderPermissions(); return; }
     }
     try { const r = await postJSON("/api/ai/permissions", { mode }); if (r.ok) { A.perm = r; toast(PERM_LABEL[mode] + ": used from the next message in each chat."); } else toast(r.error || "Couldn't change it."); }
@@ -1853,16 +1934,15 @@
     const pane = $("#ai-pane"); if (!pane) return;
     const P = A.perm;
     if (!P) { setHTML(pane, card("Permissions", html`<div class="empty"><div class="spin"></div>Loading…</div>`)); return; }
-    const who = P.user ? html`<b>${P.user}</b>` : "the terminal user";
     const opt = (mode, title, sub, items, tone) => html`<button class="perm-opt ${P.mode === mode ? "on" : ""} ${tone}" data-ai="perm-set" data-mode="${mode}" aria-pressed="${P.mode === mode}">
       <div class="row" style="gap:8px;align-items:center"><span class="perm-radio"></span><b>${title}</b>${P.mode === mode ? chip("in use", "good") : ""}</div>
       <div class="muted small" style="margin-top:4px">${sub}</div><ul class="small">${items.map((x) => html`<li>${x}</li>`)}</ul></button>`;
-    setHTML(pane, html`<div class="card"><h3 style="margin:0">Permissions</h3>
-      <div class="muted small mt">What the chat's AI may do without asking you first, when its skills let it change things: Python, files and the shell (as ${who}, never root), fetching pages you didn't point it to, and saving playlists. Searching, reading and looking things up never need asking.</div>
+    setHTML(pane, html`${bridgePanel()}<div class="card mt"><h3 style="margin:0">Permissions</h3>
+      <div class="muted small mt">What the chat's AI may do without asking you first, when its skills let it change things: Python, files and the shell on your computer, fetching pages you didn't point it to, and saving playlists. Searching, reading and looking things up never need asking.</div>
       <div class="perm-grid mt">
         ${opt("ask", "Ask me first", "Every change waits for your Allow or Deny in the chat.", ["Editing or creating a file", "Running a command or Python", "Fetching a page the conversation didn't point to", "Saving a playlist"], "")}
         ${opt("auto", "Auto-accept", "Everyday actions go ahead; it still asks when something could do damage.", ["Goes ahead: edits in its work folder, Python, ordinary commands, playlists, pages", "Still asks: risky commands (deleting lots of files, sudo, installing software)", "Still asks: secrets, sensitive files and anything outside its work folder"], "warn")}
-        ${opt("all", "Allow everything", "No questions at all. Fast, and it can break things.", ["Runs any command and changes any file " + (P.user ? "as " + P.user : "as the terminal user"), "Only your deny rules stop it", "Still never root, and never through public access"], "bad")}
+        ${opt("all", "Allow everything", "No questions at all. Fast, and it can break things.", ["Runs any command and changes any file on your computer", "Only your deny rules stop it", "Still never through public access"], "bad")}
       </div>
       ${!P.code ? html`<p class="warn-t small mt">Python, files and the shell are off here (${P.code_why}), so this only covers pages and playlists.</p>` : ""}
       <p class="faint small mt">A change is used from the next message in each chat. Things that went ahead by themselves show in the chat as "allowed automatically".</p></div>
@@ -1870,7 +1950,7 @@
       <div class="muted small mt">Whether the AI may look things up on the internet (web search, pages, Wikipedia, arXiv, your search APIs and Research reports). The dashboard enforces it for every chat and model, not just by asking the model.</div>
       <div class="perm-grid mt">${(() => { const m = (A.search && A.search.mode) || "auto", o = (mode, title, sub) => html`<button class="perm-opt ${m === mode ? "on" : ""}" data-ai="search-set" data-mode="${mode}" aria-pressed="${m === mode}">
         <div class="row" style="gap:8px;align-items:center"><span class="perm-radio"></span><b>${title}</b>${m === mode ? chip("in use", "good") : ""}</div><div class="muted small" style="margin-top:4px">${sub}</div></button>`;
-        return html`${o("auto", "Automatic", "It may search when it helps (and when a chat asks it to search first).")}${o("off", "Off", "It answers from the conversation, your files and what the model already knows, and says so when it can't check something current. Its Python and shell can't reach the internet either.")}`; })()}</div>
+        return html`${o("auto", "Automatic", "It may search when it helps (and when a chat asks it to search first).")}${o("off", "Off", "It answers from the conversation, your files and what the model already knows, and says so when it can't check something current.")}`; })()}</div>
       <p class="faint small mt">For one message only, type <span class="mono">/nosearch</span> before it. <span class="mono">/search on</span> or <span class="mono">/search off</span> changes this setting from the chat.</p></div>`);
   }
 
@@ -2085,6 +2165,21 @@
     else if (a === "stop-load") { if (A.loadingModel) A.loadingModel.cancelled = true; }
     else if (a === "stop-compress") { if (A.sumCtrl) A.sumCtrl.abort(); }
     else if (a === "chat-settings") settingsPanel();
+    else if (a === "bridge-pair") {
+      try {
+        const r = await postJSON("/api/ai/bridge/pair", {});
+        if (r.ok) { A.bridgePair = { code: r.code, expires: r.expires }; renderPermissions(); }
+        else toast(r.error || "Couldn't pair this computer.");
+      } catch (err) { toast("Couldn't reach the dashboard."); }
+    }
+    else if (a === "bridge-copy") { const input = $("#bridge-command"); if (input) copyText(input.value); }
+    else if (a === "bridge-forget") {
+      try {
+        const r = await postJSON("/api/ai/bridge/forget", {});
+        if (r.ok) { A.bridgePair = null; A.plugins = null; toast("Bridge forgotten."); await loadBridge(true); }
+        else toast(r.error || "Couldn't forget this computer.");
+      } catch (err) { toast("Couldn't reach the dashboard."); }
+    }
     else if (a === "suggest") { send(el.textContent); }
     else if (a === "stop") stopStream();
     else if (a === "slash-pick") { slashPick(el.dataset.cmd); }
@@ -2235,7 +2330,11 @@
     else if (t.id === "cs-web" && c) { c.web = t.checked; saveChats(); }
     else if (t.id === "cs-auto-skills" && c) { c.skills_auto = t.checked; saveChats(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); setHTML($("#plugin-list"), pluginList(c)); }
     else if (t.id === "cs-autofix" && c) { c.autofix = t.checked; saveChats(); }
-    else if (t.id && t.id.startsWith("cp-") && c) { const id = t.id.slice(3); c.skills_auto = false; c.plugins = (c.plugins || []).filter((x) => x !== id).concat(t.checked ? [id] : []); saveChats(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); setHTML($("#plugin-list"), pluginList(c)); }
+    else if (t.id && t.id.startsWith("cp-") && c) {
+      const id = t.id.slice(3), plugin = (A.plugins || []).find((p) => p.id === id);
+      if (t.checked && plugin && plugin.code && !plugin.available) { t.checked = false; toast("Connect your computer first."); return; }
+      c.skills_auto = false; c.plugins = (c.plugins || []).filter((x) => x !== id).concat(t.checked ? [id] : []); saveChats(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); setHTML($("#plugin-list"), pluginList(c));
+    }
   });
   document.addEventListener("change", (e) => {
     const c = curChat();

@@ -1,15 +1,13 @@
 """Plugins for the dashboard chat: the AI can search the web, look things up, read your music library and history,
-create playlists, calculate, run Python and use files,
-by running yardcode's agent for the conversation and streaming what it does to the page.
+create playlists, calculate, and use tools on your computer through nodeyard-bridge.
 
 Each chat gets its own `yardcode --serve-json` process (JSON lines in and out, see yardcode/src/yardcode/serve.py). Music tools
-read the signed-in user's local Nodeyard music data; playlist writes ask first. Python, files and shell run as the terminal
-user (never root), only over Tailscale or your own network, and every change asks you first (a card with Allow / Deny in the chat).
+read the signed-in user's local Nodeyard music data; playlist writes ask first. Code and file tools run on the computer
+of the person using the chat, through nodeyard-bridge. Every change asks first (a card with Allow / Deny in the chat).
 """
 import json
 import os
 import queue
-import re
 import secrets
 import subprocess
 import sys
@@ -22,7 +20,7 @@ import turns
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 PLUGINS = [
-    # id, label, what it does, tools, runs code or changes things (needs the terminal user)
+    # id, label, what it does, tools, uses the connected computer
     ("web", "Web search", "Searches the internet and reads pages (with sources)", ["WebSearch", "WebFetch"], False),
     ("wikipedia", "Wikipedia", "Looks things up on Wikipedia", ["Wikipedia"], False),
     ("arxiv", "arXiv", "Finds research papers", ["Arxiv"], False),
@@ -30,8 +28,8 @@ PLUGINS = [
     ("calculator", "Calculator", "Exact maths instead of guessing", ["Calculator"], False),
     ("tasks", "Task list", "Keeps a visible to-do list for bigger jobs", ["TodoWrite"], False),
     ("music", "Music", "Reads your liked songs and listening history and can create playlists from your own music", ["MusicLibrary", "CreateMusicPlaylist"], False),
-    ("python", "Code interpreter", "Runs Python the AI writes, like a notebook (asks you first)", ["Python"], True),
-    ("files", "Files and shell", "Reads and edits files and runs commands in a work folder (asks you first)", ["Read", "Write", "Edit", "LS", "Glob", "Grep", "Bash"], True),
+    ("python", "Code interpreter", "Runs Python the AI writes on your computer, like a notebook (asks you first)", ["Python"], True),
+    ("files", "Files and shell", "Reads and edits files and runs commands on your computer (asks you first)", ["Read", "Write", "Edit", "LS", "Glob", "Grep", "Bash"], True),
 ]
 BY_ID = {p[0]: p for p in PLUGINS}
 # How much the chat's AI may do without asking (AI › Permissions), saved with the dashboard's settings. Each is one of
@@ -62,6 +60,7 @@ class Proc:
     def __init__(self, owner, signature, argv, env):
         self.owner, self.signature = owner, signature
         self.q = queue.Queue()
+        self.send_lock = threading.Lock()
         self.last = time.time()
         self.busy = False
         self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env, start_new_session=True)
@@ -77,11 +76,12 @@ class Proc:
 
     def send(self, obj):
         self.last = time.time()
-        try:
-            self.p.stdin.write(json.dumps(obj) + "\n")
-            self.p.stdin.flush()
-        except (OSError, ValueError):
-            raise AgentError("The AI's helper stopped. Send your message again.", 410)
+        with self.send_lock:
+            try:
+                self.p.stdin.write(json.dumps(obj) + "\n")
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                raise AgentError("The AI's helper stopped. Send your message again.", 410)
 
     @property
     def alive(self):
@@ -102,7 +102,6 @@ class Agents:
     def __init__(self, ctx, args):
         self.ctx = ctx
         self.demo = bool(getattr(args, "demo", False))
-        self.user = getattr(args, "terminal_user", "") or ""
         self.bin = find_yardcode()
         self.procs = {}
         self.lock = threading.Lock()
@@ -115,8 +114,17 @@ class Agents:
             with self.lock:
                 for cid, pr in list(self.procs.items()):
                     if not pr.alive or (not pr.busy and now - pr.last > IDLE_SECONDS):
+                        self._cancel_jobs(pr)
                         pr.stop()
                         self.procs.pop(cid, None)
+
+    def _cancel_jobs(self, pr):
+        self._cancel_chat_jobs(pr.owner, getattr(pr, "chat_id", ""))
+
+    def _cancel_chat_jobs(self, owner, cid):
+        bridge = getattr(self.ctx, "bridge", None)
+        if bridge is not None:
+            bridge.cancel_chat(owner, cid)
 
     # ---- what can be switched on ------------------------------------------------------------------------
     # ---- permissions -----------------------------------------------------------------------------------------
@@ -127,7 +135,7 @@ class Agents:
 
     def perm_view(self, h):
         ok, why = self.code_ok(h)
-        return {"mode": self.perm_mode(), "user": self.user or "", "code": ok, "code_why": why, "demo": self.demo}
+        return {"mode": self.perm_mode(), "user": "", "code": ok, "code_why": why, "demo": self.demo}
 
     def set_perm_mode(self, h, body):
         mode = body.get("mode")
@@ -152,10 +160,11 @@ class Agents:
     def code_ok(self, h):
         if self.demo:
             return True, ""
-        if not self.user:
-            return False, "needs the terminal user (restart the dashboard with sudo from your own account)"
         if h._forwarded() is not None:
             return False, "not available through public access"
+        bridge = getattr(self.ctx, "bridge", None)
+        if bridge is None or not bridge.status(h._token() or "local").get("connected"):
+            return False, "connect your computer: AI > Your computer"
         return True, ""
 
     def listing(self, h):
@@ -205,7 +214,7 @@ class Agents:
     def _argv(self, plugins, max_tokens, target="split", music_cookie=""):
         tools = sorted({t for p in plugins for t in BY_ID[p][3]})
         base, key, model = self._model(target)
-        code = any(BY_ID[p][4] for p in plugins)
+        remote_tools = sorted({t for p in plugins if BY_ID[p][4] for t in BY_ID[p][3]})
         music_enabled = "music" in plugins
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "YARDCODE_API_KEY": key, "YARDCODE_HOME": "/tmp/yardcode-dash",
                "YARDCODE_DATA": "/tmp/yardcode-dash-data", "HOME": "/tmp"}
@@ -221,20 +230,12 @@ class Agents:
             env["NODEYARD_MUSIC_COOKIE"] = str(music_cookie or "")[:2048]
         cmd = [sys.executable, self.bin, "--serve-json", "--no-session", "--tools", ",".join(tools), "--api-base", base, "--model", model, "--max-tokens", str(max_tokens or 0),
                "--permission-mode", PERM_MODES[self.perm_mode()], "--no-color"]
+        if remote_tools:
+            cmd += ["--remote-tools", ",".join(remote_tools)]
         no_search = not any(p in aisearch.SEARCH_PLUGINS for p in plugins)
         if no_search:   # (web search off, or this chat doesn't use it: say so, and refuse the tools if asked anyway)
             cmd += ["--disallowedTools", " ".join(aisearch.SEARCH_TOOLS), "--append-system-prompt", aisearch.NOTE]
-        if code:   # outside the dashboard's sandbox, as the terminal user, in their home folder
-            net = []
-            if not aisearch.allowed(self.ctx):   # its Python and shell may reach this machine and the model, not the internet
-                host = base.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
-                net = ["-p", "IPAddressDeny=any", "-p", "IPAddressAllow=localhost"] + (["-p", "IPAddressAllow=" + host] if re.match(r"^[0-9a-fA-F.:]+$", host) else [])
-            cmd = ["systemd-run", "--quiet", "--collect", "--pipe", "--wait", "--uid=" + self.user, "--setenv=YARDCODE_API_KEY", "-p", "WorkingDirectory=~",
-                   "--setenv=LANG=C.UTF-8", "--description=nodeyard dashboard AI plugins"] + net + cmd
-            if music_enabled:
-                cmd[cmd.index("--description=nodeyard dashboard AI plugins"):cmd.index("--description=nodeyard dashboard AI plugins")] = ["--setenv=NODEYARD_MUSIC_URL", "--setenv=NODEYARD_MUSIC_COOKIE"]
-        else:
-            cmd += ["--cwd", "/tmp"]
+        cmd += ["--cwd", "/tmp"]
         return cmd, env
 
     def get(self, h, cid, plugins, max_tokens, create=True, target="split", music_cookie=""):
@@ -244,6 +245,7 @@ class Agents:
         with self.lock:
             pr = self.procs.get(cid)
             if pr and (pr.owner != owner or not pr.alive or pr.signature != sig):
+                self._cancel_jobs(pr)
                 pr.stop()
                 self.procs.pop(cid, None)
                 pr = None
@@ -257,6 +259,7 @@ class Agents:
                         raise AgentError("yardcode isn't installed next to nodeyard on this server.", 501)
                     argv, env = self._argv(plugins, max_tokens, target, music_cookie)
                     pr = Proc(owner, sig, argv, env)
+                pr.chat_id = cid
                 self.procs[cid] = pr
             return pr, owner
 
@@ -336,6 +339,7 @@ class Agents:
         mode = self.perm_mode()
 
         def cancel():
+            self._cancel_jobs(pr)
             try:
                 pr.send({"type": "interrupt"})
             except AgentError:
@@ -356,6 +360,29 @@ class Agents:
                         ev = {"type": "exit"}
                     else:
                         continue
+                if ev.get("type") == "remote_tool":
+                    bridge = getattr(self.ctx, "bridge", None)
+                    item = bridge.enqueue(pr.owner, getattr(pr, "chat_id", ""), {
+                        "kind": "tool", "name": str(ev.get("name") or "")[:80],
+                        "input": ev.get("input") if isinstance(ev.get("input"), dict) else {},
+                    }) if bridge is not None else None
+                    shown = dict(ev)
+                    if item and item.get("bridge_name"):
+                        shown["bridge_name"] = item["bridge_name"]
+                    turn.push(shown)
+                    if item is None:
+                        output, is_error = "Your computer isn't connected. Open AI > Your computer and start nodeyard-bridge.", True
+                    else:
+                        remote = bridge.wait(item, 170)
+                        if remote is None:
+                            output, is_error = "Your computer isn't connected. Open AI > Your computer and start nodeyard-bridge.", True
+                        elif remote.get("cancelled"):
+                            output, is_error = "Tool request cancelled.", True
+                        else:
+                            output = str(remote.get("output") or "")[:1000000]
+                            is_error = bool(remote.get("is_error"))
+                    pr.send({"type": "remote_result", "id": str(ev.get("id") or ""), "output": output, "is_error": is_error})
+                    continue
                 if ev.get("type") == "permission" and mode == "auto" and ev.get("id") and self.auto_ok(ev):
                     # auto-accept: say yes here, and show the page what went ahead instead of asking
                     pr.send({"type": "permission_reply", "id": str(ev["id"]), "decision": "allow", "scope": "once", "feedback": ""})
@@ -380,7 +407,7 @@ class Agents:
                 lifecycle.end(token)
 
     # ---- running the code the AI wrote (the Run button on code blocks) -------------------------------------------------------
-    RUNNERS = {"python": ["python3", "-u", "-c"], "bash": ["bash", "-c"], "node": ["node", "-e"]}
+    RUNNERS = {"python": "python", "bash": "bash", "node": "javascript"}
     run_slots = threading.BoundedSemaphore(2)
 
     def run_code(self, h, body):
@@ -392,9 +419,8 @@ class Agents:
             return h._json({"ok": False, "error": "Send between 1 and 60,000 characters of code."}, 400)
         if len(stdin) > 100000:
             return h._json({"ok": False, "error": "Keep the input under 100,000 characters."}, 400)
-        ok, why = self.code_ok(h)
-        if not ok:
-            return h._json({"ok": False, "error": "Running code is off: %s." % why}, 403)
+        if not self.demo and h._forwarded() is not None:
+            return h._json({"ok": False, "error": "Running code is off: not available through public access."}, 403)
         if not self.run_slots.acquire(blocking=False):
             return h._json({"ok": False, "error": "Two programs are running already. Wait for one to finish."}, 429)
         t0 = time.time()
@@ -403,28 +429,26 @@ class Agents:
                 time.sleep(0.3)
                 shown = ("\n[it was given input]" if stdin else "")
                 return h._json({"ok": True, "rc": 0, "out": "(demo) the %s code was not run.%s\n42" % (lang, shown), "seconds": 0.3, "truncated": False})
-            cmd = ["systemd-run", "--quiet", "--collect", "--pipe", "--wait", "--uid=" + self.user, "-p", "WorkingDirectory=~", "-p", "RuntimeMaxSec=30",
-                   "--setenv=PYTHONUNBUFFERED=1", "--setenv=NO_COLOR=1", "--setenv=LANG=C.UTF-8", "--description=nodeyard dashboard: code from the chat"] + self.RUNNERS[lang] + [code]
+            bridge = getattr(self.ctx, "bridge", None)
+            owner = h._token() or "local"
+            if bridge is None or not bridge.status(owner).get("connected"):
+                return h._json({"ok": False, "error": "Connect your computer to run code (AI > Your computer)."}, 409)
+            chat = str(body.get("chat") or "run-code")[:64]
+            item = bridge.enqueue(owner, chat, {"kind": "run", "lang": self.RUNNERS[lang], "code": code, "stdin": stdin})
+            if item is None:
+                return h._json({"ok": False, "error": "Connect your computer to run code (AI > Your computer)."}, 409)
+            result = bridge.wait(item, 170)
+            if result is None:
+                return h._json({"ok": False, "error": "Your computer did not reply in time. Start nodeyard-bridge and try again."}, 504)
+            if result.get("cancelled"):
+                return h._json({"ok": False, "error": "Code run cancelled."}, 409)
             try:
-                # stdin is fed to the program when the code block asked for input; without it the program sees EOF.
-                p = subprocess.Popen(cmd, stdin=(subprocess.PIPE if stdin else subprocess.DEVNULL),
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
-                try:
-                    out, _ = p.communicate(input=(stdin if stdin else None), timeout=40)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    out, _ = p.communicate()
-                    out = (out or "") + "\n[stopped: it ran for more than 30 seconds]"
-            except OSError as e:
-                return h._json({"ok": False, "error": "Couldn't start it: %s" % e}, 500)
-            out = out or ""
-            truncated = len(out) > 20000
-            if truncated:
-                out = out[:12000] + "\n... [output cut] ...\n" + out[-6000:]
-            rc = p.returncode
-            if "Failed to execute" in out and rc not in (0, None) and lang == "node":
-                out += "\n(node isn't installed on this machine)"
-            h._json({"ok": True, "rc": rc, "out": out, "seconds": round(time.time() - t0, 1), "truncated": truncated})
+                rc = int(result.get("rc", -1))
+                seconds = max(0.0, float(result.get("seconds", time.time() - t0)))
+            except (TypeError, ValueError):
+                return h._json({"ok": False, "error": "Your computer returned an invalid result."}, 502)
+            out = str(result.get("out") or "")
+            return h._json({"ok": True, "rc": rc, "out": out[:1000000], "seconds": round(seconds, 1), "truncated": bool(result.get("truncated"))})
         finally:
             self.run_slots.release()
 
@@ -437,15 +461,23 @@ class Agents:
         h._json({"ok": True})
 
     def stop(self, h, body):
-        pr = self.procs.get(str(body.get("chat") or "")[:64])
-        if pr is not None and pr.owner == (h._token() or "local"):
+        cid = str(body.get("chat") or "")[:64]
+        owner = h._token() or "local"
+        self._cancel_chat_jobs(owner, cid)
+        pr = self.procs.get(cid)
+        if pr is not None and pr.owner == owner:
             pr.send({"type": "interrupt"})
         h._json({"ok": True})
 
     def reset(self, h, body):
+        cid = str(body.get("chat") or "")[:64]
+        owner = h._token() or "local"
+        self._cancel_chat_jobs(owner, cid)
         with self.lock:
-            pr = self.procs.pop(str(body.get("chat") or "")[:64], None)
-        if pr is not None and pr.owner == (h._token() or "local"):
+            pr = self.procs.get(cid)
+            if pr is not None and pr.owner == owner:
+                self.procs.pop(cid, None)
+        if pr is not None and pr.owner == owner:
             pr.stop()
         h._json({"ok": True})
 

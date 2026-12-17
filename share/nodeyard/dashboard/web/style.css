@@ -645,6 +645,12 @@ html.embed .tbox { height: calc(100vh - 150px); }
 
 /* chat plugins: tool cards and permission cards */
 .plugins { margin-top: 10px; } .plug { margin: 6px 0 0; } .plug input:disabled + span { opacity: .55; }
+.ai-bridge { margin-bottom: 14px; }
+.ai-bridge > p { margin-bottom: 0; }
+.bridge-pairing { padding-top: 10px; border-top: 1px solid var(--line); }
+.bridge-command { align-items: center; }
+.bridge-command .input { flex: 1; min-width: 0; }
+.bridge-ran { color: var(--muted); font-size: 11px; }
 .toolcard { margin: 6px 0; border: 1px solid var(--line2); border-radius: 10px; background: var(--panel2); font-size: 12.5px; overflow: hidden; }
 .toolcard > summary { cursor: pointer; padding: 7px 10px; display: flex; gap: 8px; align-items: center; list-style: none; flex-wrap: wrap; }
 .toolcard > summary::-webkit-details-marker { display: none; } .toolcard .tres { margin-left: auto; color: var(--muted); }
