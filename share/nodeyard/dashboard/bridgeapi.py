@@ -18,6 +18,9 @@ CONNECTED_SECONDS = 40
 POLL_SECONDS = 25
 CLAIM_LIMIT = 10
 CLAIM_WINDOW = 60
+# The dashboard has one password, so one user: every signed-in browser shares the paired computers. (The chat code
+# passes its session cookie as "owner"; it must never be stored, and a new sign-in must not lose the pairing.)
+OWNER = "dashboard"
 
 
 class BridgeService:
@@ -56,6 +59,7 @@ class BridgeService:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     def pair(self, owner):
+        owner = OWNER
         with self.lock:
             now = time.time()
             self.codes = {c: v for c, v in self.codes.items() if v["expires"] > now}
@@ -100,6 +104,7 @@ class BridgeService:
             return key, rec["owner"], dict(rec)
 
     def status(self, owner):
+        owner = OWNER
         now = time.time()
         with self.lock:
             choices = [(r.get("last_seen", 0), r) for r in self.tokens.values() if r.get("owner") == owner]
@@ -111,6 +116,7 @@ class BridgeService:
         return {"ok": True, "connected": True, "name": rec.get("name", ""), "folder": rec.get("folder", ""), "last_seen": seen}
 
     def forget(self, owner):
+        owner = OWNER
         with self.lock:
             self.tokens = {k: v for k, v in self.tokens.items() if v.get("owner") != owner}
             self.codes = {k: v for k, v in self.codes.items() if v.get("owner") != owner}
@@ -118,6 +124,7 @@ class BridgeService:
             self._cancel_locked(lambda p: p["owner"] == owner)
 
     def enqueue(self, owner, chat, job):
+        owner = OWNER
         status = self.status(owner)
         if not status.get("connected"):
             return None
@@ -163,6 +170,7 @@ class BridgeService:
             return True
 
     def cancel_chat(self, owner, chat):
+        owner = OWNER
         with self.lock:
             self._cancel_locked(lambda p: p["owner"] == owner and p["chat"] == chat)
 

@@ -83,14 +83,14 @@ class BridgeApiTests(unittest.TestCase):
         _, status = self.claim("NOPE2345", peer="192.0.2.10")
         self.assertEqual(status, 429)
 
-    def test_token_auth_and_owner_scoped_poll(self):
-        token_a = self.claim(self.pair("owner-a")["code"])[0]["token"]
-        token_b = self.claim(self.pair("owner-b")["code"], "owner-b", "100.64.0.3")[0]["token"]
+    def test_token_auth_and_one_user(self):
+        # The dashboard has one user: a bridge paired from one sign-in serves the next one too,
+        # and the session cookie used as "owner" is never written to disk.
+        token = self.claim(self.pair("cookie-secret-a")["code"])[0]["token"]
         self.assertIsNone(self.ctx.bridge.authenticate("not-a-token"))
-        self.ctx.bridge.enqueue("owner-a", "chat-a", {"kind": "tool", "name": "Read", "input": {"path": "x"}})
-        self.ctx.bridge.enqueue("owner-b", "chat-b", {"kind": "run", "lang": "python", "code": "print(1)", "stdin": ""})
-
-        h = Handler(self.ctx, token=token_a)
+        self.assertTrue(self.ctx.bridge.status("cookie-secret-b").get("connected"))
+        self.ctx.bridge.enqueue("cookie-secret-b", "chat-b", {"kind": "tool", "name": "Read", "input": {"path": "x"}})
+        h = Handler(self.ctx, token=token)
         self.ctx.get_routes["/api/ai/bridge/poll"](h, {})
         result = h.responses[-1][0]
         self.assertEqual(result["job"]["name"], "Read")
@@ -98,9 +98,9 @@ class BridgeApiTests(unittest.TestCase):
         bad = Handler(self.ctx, token="bad")
         self.ctx.get_routes["/api/ai/bridge/poll"](bad, {})
         self.assertEqual(bad.responses[-1][1], 401)
-        other = self.ctx.bridge.take("owner-b", timeout=0.01)
-        self.assertEqual(other["kind"], "run")
-        self.assertTrue(token_b)
+        saved = Path(self.tmp.name, "bridges.json").read_text()
+        self.assertNotIn("cookie-secret", saved)
+        self.assertNotIn(token, saved)
 
     def test_result_wakes_waiting_job(self):
         token = self.claim(self.pair()["code"])[0]["token"]
