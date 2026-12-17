@@ -271,7 +271,25 @@ def build_pod(pod, usage):
 MiB = 1048576
 
 
-def load_progress(main, split_pods, shares, rpc, gpu_node=""):
+def _parse_share_annotation(value):
+    """Read nodeyard/shares entries such as "node=4096,node GPU=2048"."""
+    out = []
+    for item in (value or "").split(","):
+        if "=" not in item:
+            continue
+        label, raw = item.rsplit("=", 1)
+        try:
+            mib = float(raw)
+        except (TypeError, ValueError):
+            continue
+        gpu = label.endswith(" GPU")
+        node = label[:-4] if gpu else label
+        if node and mib >= 0:
+            out.append((node + (" GPU" if gpu else ""), mib, gpu))
+    return out
+
+
+def load_progress(main, split_pods, shares, rpc, gpu_node="", single_mode=False, share_labels=None):
     """How far the split model is with loading, from what the pods hold in memory:
     each RPC server's memory grows towards its planned share (-ts) as the main server
     sends it the weights, and the main server's working set grows as it reads the file.
@@ -293,6 +311,20 @@ def load_progress(main, split_pods, shares, rpc, gpu_node=""):
     per = []
     got_all = 0
     read_mib = (mp.get("mem") or 0) / MiB
+    if single_mode:
+        read_rss_mib = (mp.get("mem_rss") or mp.get("mem") or 0) / MiB
+        for node, mib, gpu in share_labels or []:
+            if gpu:
+                got = 0.0  # gpu_progress() fills this from the card's live use
+            else:
+                got = max(0.0, min(float(mib), read_rss_mib - 48))
+                if mib and got >= 0.93 * mib:
+                    got = float(mib)
+            got_all += got
+            per.append({"node": node, "got_mib": round(got), "share_mib": round(mib)})
+        pct = round(100 * got_all / total, 1) if total else 0
+        file_pct = min(100.0, round(100 * (mp.get("mem") or 0) / MiB / total, 1)) if total and not dio else None
+        return {"phase": "warming up" if pct >= 99.5 else "loading", "pct": min(100, pct), "file_pct": file_pct, "nodes": per}
     for i, mib in enumerate(shares):
         if i >= len(rpc):
             node = (gpu_node + " GPU") if gpu_node else "?"
@@ -721,12 +753,22 @@ class KubeSource:
                 for p in svc["spec"].get("ports", []) or []:
                     node_port = p.get("nodePort") or node_port
             job = next((j for j in raw["jobs"].get("items", []) if j["metadata"]["namespace"] == "ai-split"), None)
-            shares = [float(x) for x in opt("-ts").split(",") if re.match(r"^[0-9.]+$", x)]
-            rpc = [x.split(".")[0].replace("rpc-", "", 1) for x in opt("--rpc").split(",") if x]
-            # one share more than RPC servers: the main node's own GPU (it comes last)
-            tpl = (main or {}).get("spec", {}).get("template", {}).get("spec", {})
+            template = (main or {}).get("spec", {}).get("template", {})
+            annotations = (main or {}).get("metadata", {}).get("annotations") or {}
+            tpl = template.get("spec", {})
             gpu_node = (tpl.get("nodeSelector") or {}).get("kubernetes.io/hostname", "") if tpl.get("runtimeClassName") == "nvidia" else ""
-            labels = rpc + [(gpu_node + " GPU") if gpu_node else "?"] * max(0, len(shares) - len(rpc))
+            rpc = [x.split(".")[0].replace("rpc-", "", 1) for x in opt("--rpc").split(",") if x]
+            single_mode = annotations.get("nodeyard/mode") == "single" or (not opt("--rpc") and bool(annotations.get("nodeyard/shares")))
+            share_labels = _parse_share_annotation(annotations.get("nodeyard/shares")) if not opt("--rpc") else []
+            if share_labels:
+                shares = [mib for _, mib, _ in share_labels]
+                labels = [label for label, _, _ in share_labels]
+                gpu_flags = [gpu for _, _, gpu in share_labels]
+            else:
+                shares = [float(x) for x in opt("-ts").split(",") if re.match(r"^[0-9.]+$", x)]
+                # one share more than RPC servers: the main node's own GPU (it comes last)
+                labels = rpc + [(gpu_node + " GPU") if gpu_node else "?"] * max(0, len(shares) - len(rpc))
+                gpu_flags = [i >= len(rpc) for i in range(len(shares))]
             gate_ds = next((d for d in raw["daemonsets"].get("items", []) if d["metadata"]["namespace"] == "ai-split" and d["metadata"]["name"] == "llama-gate"), None)
             gate = None
             if gate_ds:
@@ -739,7 +781,7 @@ class KubeSource:
             # notices nor fails its health check: the model looks ready and isn't.
             lost = []
             ready = bool(main and main.get("status", {}).get("readyReplicas"))
-            if ready:
+            if ready and not single_mode:
                 items = [i for i in raw["pods"].get("items", []) if i["metadata"].get("namespace") == "ai-split" and not i["metadata"].get("deletionTimestamp")]
                 main_started = max([_started(i, "server") for i in items if i["metadata"]["name"].startswith("llama-main-")] or [0])
                 for name in rpc:
@@ -763,14 +805,14 @@ class KubeSource:
             ai["split"] = {
                 "threads": threads, "main_node": (tpl.get("nodeSelector") or {}).get("kubernetes.io/hostname", ""), "kv": opt("-ctk") or "f16",
                 "stale": ({"nodes": [x["node"] for x in lost], "why": "; ".join(x["why"] for x in lost)} if lost else None),
-                "load": load_progress(main, split_pods, shares, rpc, gpu_node),
+                "load": load_progress(main, split_pods, shares, rpc, gpu_node, single_mode, share_labels),
                 "gate": gate,
                 "model": os.path.basename(opt("-m")), "alias": opt("--alias"), "ctx": opt("-c"),
                 "ready": bool(main and main.get("status", {}).get("readyReplicas")),
                 "loaded": bool(main and main.get("spec", {}).get("replicas", 1) > 0),
                 "node_port": node_port, "auth": "--api-key-file" in args,
                 "download": ("done" if job and job.get("status", {}).get("succeeded") else ("running" if job else "none")),
-                "shares": [{"node": labels[i], "mib": shares[i], "gpu": i >= len(rpc)} for i in range(len(shares))],
+                "shares": [{"node": labels[i], "mib": shares[i], "gpu": gpu_flags[i]} for i in range(len(shares))],
                 "pods": [{"name": p["name"], "node": p["node"], "status": p["status"], "ready": p["ready"], "restarts": p["restarts"],
                           "last_reason": p.get("last_reason", ""), "last_finished": p.get("last_finished", 0)}
                          for p in split_pods],

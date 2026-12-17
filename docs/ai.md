@@ -82,12 +82,12 @@ on the smallest node. Rough guide for CPU-only nodes:
 The API is in-cluster by default; `--nodeport 31434` also exposes it on
 every node's address (inside your network only).
 
-## One big model across several machines (experimental)
+## One model across CPU, GPU, and nodes (experimental)
 
-**Experimental and slow over ethernet.** Every generated token passes
-through every participating node, so speed is set by the slowest machine
-and the network, and all nodes must stay on. It lets you run a model that
-no single machine could.
+**Experimental.** When weights span several nodes, every generated token
+passes through each node, so speed depends on the slowest machine and the
+network. All participating nodes must stay on. A single-node plan can use
+the machine's CPU memory and GPU together without an RPC hop.
 
 ```bash
 nodeyard ai split plan [--model auto|owner/repo:file.gguf] [--main NODE] [--nodes a,b,c]
@@ -151,12 +151,16 @@ keep-alive again after every request it forwards. The disk inventory is saved by
 dashboard and in the browser, so recent model locations remain visible while
 unavailable nodes recover; a complete disk scan refreshes that saved list.
 
-It uses [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc):
+Multi-node plans use [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc):
 each node runs an RPC server holding a share of the model's layers, sized
 from its live free memory minus a reserve; one **main** node runs
 `llama-server`, which downloads the model (resumable, checksum-verified,
 disk-space checked), sends each node its share, and serves a chat page and
 an OpenAI-compatible API (`/v1/chat/completions`) on port 31435.
+
+When only the main node holds weights, Nodeyard skips RPC and lets llama.cpp
+fit the CPU and GPU shares to available memory. Set `NODEYARD_SPLIT_SINGLE=0`
+to use the older RPC layout for a single-node plan.
 
 By default (`--model auto`) it picks the biggest quantization of
 Qwen3.6-35B-A3B (a mixture-of-experts model that activates ~3B parameters
