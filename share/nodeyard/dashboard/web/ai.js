@@ -814,13 +814,14 @@
   // One answer of the AI with skills: a new one (topts.body) or one picked up again (topts.seq, no body).
   async function agentTurn(c, msg, t, topts) {
     const ctrl = new AbortController();
-    A.stream = { ctrl, chat: c.id, sid: topts.id, agent: true }; msg.pending = true; msg.error = ""; msg.lost = null; paintSend(); paintLast();
+    A.stream = { ctrl, chat: c.id, sid: topts.id, agent: true, queuedAt: 0 }; msg.pending = true; msg.error = ""; msg.lost = null; paintSend(); paintLast();
+    const queue = await queueWait(c, topts.body ? t : null);   // a picked-up answer is already on the model
     const t0 = performance.now(); let raf = 0, usage = null, ended = false;
     const paint = () => { raf = 0; paintLast(); };
     try {
       for await (const ev of followTurn(Object.assign({}, topts, { signal: ctrl.signal, onState: turnState(msg, () => { if (!raf) raf = requestAnimationFrame(paint); }) }))) {
-        if (ev.type === "text") { msg.content += ev.delta; liveRead(msg); }
-        else if (ev.type === "thinking") msg.thinking += ev.delta;
+        if (ev.type === "text") { if (ev.delta) queue.end(); msg.content += ev.delta; liveRead(msg); }
+        else if (ev.type === "thinking") { if (ev.delta) queue.end(); msg.thinking += ev.delta; }
         else if (ev.type === "tool_use") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary, status: "running" });
         else if (ev.type === "remote_tool") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary || "", bridgeName: ev.bridge_name || "", status: "running" });
         else if (ev.type === "tool_result") { const x = msg.tools.find((k) => k.id === ev.id); if (x) { x.status = ev.ok ? "ok" : "bad"; x.result = ev.summary; x.text = (ev.text || "").slice(0, 2500); x.diff = ev.diff ? ev.diff.lines.slice(0, 40) : null; } }
@@ -837,6 +838,7 @@
     } catch (e) {
       if (e.name !== "AbortError") turnFailed(msg, e);
     } finally {
+      queue.end();
       if (ctrl.signal.aborted) { if (TTS.msg === msg) stopReading(); } else liveRead(msg, true);
       msg.pending = false; msg.perm = null; msg.conn = null;
       if (!msg.error && !msg.content && !msg.tools.length) msg.error = ctrl.signal.aborted ? "Stopped." : "The AI sent an empty answer.";
@@ -1069,6 +1071,7 @@
       (!ld || !ld.waitingFor) && (!ld || !ld.file || !split.model || split.model === ld.file) ? Math.max(0, Math.min(100, +sl.pct)) : null;
     const eta = pct == null ? (ld ? loadEta(null) : null) : loadEta(sl, split.model);
     const elapsed = ld ? elapsedText(Date.now() - ld.t0) : "";
+    const queuedAt = A.stream && c && A.stream.chat === c.id ? A.stream.queuedAt : 0;
     const cancelLoad = html`<button class="btn small" type="button" data-ai="stop-load" title="Stop waiting here; the model change can continue">Cancel</button>`;
     const loadNote = ld ? ld.cancelled ? html`Cancelling the wait…` :
       ld.waitingFor ? html`Waiting for another model change to finish (${ld.waitingFor})… ${elapsed} elapsed. ${cancelLoad}` :
@@ -1077,7 +1080,7 @@
         <div class="row wrap muted small" style="gap:4px 12px;margin-top:6px"><span>Your message goes out when it is ready.</span>${cancelLoad}</div>` :
       html`Loading <b>${ld.name}</b>… ${ld.line ? "(" + ld.line.slice(0, 70) + ")" : "Waiting for model progress…"} · elapsed ${elapsed}. Your message goes out when it is ready. ${cancelLoad}` :
       A.wanted && (!findTarget("split") || findTarget("split").ready === false || (S.d.ai.split && S.d.ai.split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
-    setHTML($("#chat-note"), loadNote ? loadNote : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
+    setHTML($("#chat-note"), loadNote ? loadNote : queuedAt ? html`The model is answering another chat — yours is next. Waiting ${Math.floor((Date.now() - queuedAt) / 1000)} s` : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
       A.compressing && c && A.compressing === c.id ? html`Compressing the earlier messages… <button class="btn small" type="button" data-ai="stop-compress">Stop</button>` : A.searching && c && A.searching === c.id ? html`Searching the web…` :
       cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}` : "");
   }
@@ -1100,6 +1103,26 @@
     const st = A.stream; if (!st) return;
     if (st.agent) postJSON("/api/ai/agent/stop", { chat: st.chat }).catch(() => {}); else postJSON("/api/ai/stop", { id: st.sid }).catch(() => {});
     st.ctrl.abort();
+  }
+  async function splitBusy(t) {
+    if (!t || t.id !== "split") return false;
+    try { const a = await getJSON("/api/ai/activity"); return !!(a && a.ok && +a.processing > 0); }
+    catch (e) { return false; }
+  }
+  // Before sending (so our own request isn't counted): is the model busy with another chat? Shows a note
+  // until queue.end(). Waits at most 1.5 s for the answer.
+  async function queueWait(c, t) {
+    const st = A.stream; let timer = 0, done = false;
+    const busy = await Promise.race([splitBusy(t), sleep(1500).then(() => false)]);
+    const end = () => {
+      done = true; if (timer) clearInterval(timer), timer = 0;
+      if (st && st.queuedAt) { st.queuedAt = 0; if (A.cur === st.chat) refreshChat(); }
+    };
+    if (busy && st && !st.ctrl.signal.aborted) {
+      st.queuedAt = Date.now(); if (A.cur === c.id) refreshChat();
+      timer = setInterval(() => { if (!done && A.stream === st && st.queuedAt && A.cur === c.id) refreshChat(); }, 1000);
+    }
+    return { end };
   }
   // ---- attached text and images. Image pixels are resized before being sent,
   // so several phone photos fit inside one chat request.
@@ -1619,8 +1642,9 @@
   // One plain answer: a new one (topts.body) or one picked up again (topts.seq, no body).
   async function chatTurn(c, msg, t, topts) {
     const ctrl = new AbortController();
-    A.stream = { ctrl, chat: c.id, sid: topts.id }; msg.pending = true; msg.error = ""; msg.lost = null; msg.t0 = msg.t0 || Date.now();
+    A.stream = { ctrl, chat: c.id, sid: topts.id, queuedAt: 0 }; msg.pending = true; msg.error = ""; msg.lost = null; msg.t0 = msg.t0 || Date.now();
     paintSend(); paintLast();
+    const queue = await queueWait(c, topts.body ? t : null);   // a picked-up answer is already on the model
     const waitTimer = setInterval(() => { if (!msg.content && !msg.thinking && A.cur === c.id) tickWait(msg); }, 1000);
     const t0 = performance.now(); let first = 0, chunks = 0, timings = null, raf = 0, ended = false;
     const paint = () => { raf = 0; paintLast(); };
@@ -1637,6 +1661,7 @@
         }
         const d = j.choices && j.choices[0] && j.choices[0].delta;
         if (d && (d.content || d.reasoning_content)) {
+          queue.end();
           if (!first) first = performance.now();
           chunks++;
           if (d.content) { msg.content += d.content; liveRead(msg); }
@@ -1649,6 +1674,7 @@
     } catch (e) {
       if (e.name !== "AbortError") turnFailed(msg, e);
     } finally {
+      queue.end();
       clearInterval(waitTimer);
       if (ctrl.signal.aborted) { if (TTS.msg === msg) stopReading(); } else liveRead(msg, true);
       msg.pending = false; msg.conn = null; delete msg.progress;
