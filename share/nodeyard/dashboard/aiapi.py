@@ -264,9 +264,10 @@ def relay_stream(h, conn, resp, why_cut):
     return "cut"
 
 
-def pump_stream(turn, conn, resp, why_cut):
+def pump_stream(turn, conn, resp, why_cut, transform=None):
     """relay_stream for a Turn (turns.py): the model's events are kept, so a page that lost its connection picks
-    them up again instead of the model being asked twice. Returns "done", "cut" or "stopped"."""
+    them up again instead of the model being asked twice. Returns "done", "cut" or "stopped".
+    transform(data): None passes a chunk on; a list is pushed in its place (empty = dropped)."""
     finished = writing = False
     while True:
         try:
@@ -293,7 +294,12 @@ def pump_stream(turn, conn, resp, why_cut):
                     sock.settimeout(STALL_SECONDS)
             except (OSError, AttributeError):
                 pass
-        turn.push(data)
+        swap = transform(data) if transform is not None else None
+        if swap is None:
+            turn.push(data)
+        else:
+            for item in swap:
+                turn.push(item)
     if finished:
         return "done"
     if getattr(conn, "nodeyard_stopped", False):

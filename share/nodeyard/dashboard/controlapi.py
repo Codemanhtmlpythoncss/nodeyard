@@ -225,12 +225,15 @@ def prepare_chat_target(backend, target, body, rows):
     return target, ""
 
 
-LOAD_UPDATE_SECONDS = 10   # how often a loading model streams a visible progress line to the client
+LOAD_UPDATE_SECONDS = 10   # how often a loading model streams progress to the client
+LINE_REPEAT_SECONDS = 60   # a visible line only when the progress moved, or this long after the last one (no wall of lines)
+PROMPT_UPDATE_SECONDS = 15
 
 
 def estimate_eta(samples, now, pct):
-    """Estimate seconds remaining only from recent, increasing measured progress."""
-    fresh = [(at, value) for at, value in samples if 0 <= now - at <= 120]
+    """Seconds left from the average speed since the first progress seen (a stall slows it down gently instead of
+    sending it to hours, and a burst doesn't promise the moon)."""
+    fresh = [(at, value) for at, value in samples if now - at >= 0]
     if pct is None or len(fresh) < 2:
         return None
     start, first = fresh[0]
@@ -251,6 +254,44 @@ def loading_line(phase, pct, eta):
     bar = (" " + "▓" * int(max(0, min(100, pct)) // 10) + "░" * (10 - int(max(0, min(100, pct)) // 10))) if known else ""
     etastr = (", ~%ds left" % int(eta)) if eta else ""
     return "⏳ Loading model%s (%s, %s%s)…\n" % (bar, where, pctstr, etastr)
+
+
+def _mins(secs):
+    return "%d s" % secs if secs < 90 else "%d min" % round(secs / 60.0)
+
+
+def prompt_reader(turn_id, model_id, clock=time.monotonic):
+    """For the API stream of a split model: turns llama.cpp's prompt_progress chunks (asked for by the dashboard, not
+    the client) into a visible line every PROMPT_UPDATE_SECONDS, so an agent such as Hermes shows that its big prompt
+    is being read instead of a silent wait. ctxfit strips the lines from the history again. Returns pump_stream's
+    transform: None = pass the chunk on, a list = push these instead."""
+    st = {"last": None, "t0": None, "r0": 0}
+
+    def transform(data):
+        if b'"prompt_progress"' not in data:
+            return None
+        try:
+            pp = json.loads(data).get("prompt_progress") or {}
+            total, done, cache = int(pp.get("total") or 0), int(pp.get("processed") or 0), int(pp.get("cache") or 0)
+        except (ValueError, TypeError, AttributeError):
+            return []
+        new, read = total - cache, done - cache
+        if new < 256 or read >= new:
+            return []   # short (or cached) prompts need no line; the answer follows
+        now = clock()
+        if st["t0"] is None:
+            st["t0"], st["r0"] = now, read
+        if st["last"] is not None and now - st["last"] < PROMPT_UPDATE_SECONDS:
+            return []
+        st["last"] = now
+        pct = 100.0 * max(0, read) / new
+        rate = (read - st["r0"]) / (now - st["t0"]) if now > st["t0"] else 0
+        eta = ", ~%s left" % _mins(int((new - read) / rate)) if rate > 0 else ""
+        bar = "▓" * int(pct // 10) + "░" * (10 - int(pct // 10))
+        text = "⏳ Reading the prompt %s (%d%%, %s of %s tokens%s)…\n" % (bar, int(pct), "{:,}".format(max(0, read)), "{:,}".format(new), eta)
+        return [{"id": "chatcmpl-" + turn_id, "object": "chat.completion.chunk", "created": int(time.time()), "model": model_id,
+                 "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}]
+    return transform
 
 
 def loading_chunk(turn_id, model_id, backend, phase, pct, eta, text=""):
@@ -426,6 +467,7 @@ def wait_for_split_load(backend, model_id, job_id, turn, client_gone=lambda: Fal
     started = clock()
     next_update = started
     samples = []
+    shown = [None, 0.0]   # the last visible line's (phase, pct) and when
     while True:
         if client_gone():
             return False
@@ -462,12 +504,15 @@ def wait_for_split_load(backend, model_id, job_id, turn, client_gone=lambda: Fal
         raw_pct = load.get("pct")
         pct = float(raw_pct) if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool) else None
         if pct is not None and (not samples or pct != samples[-1][1]):
-            samples.append((now, pct))
-            samples = [(at, value) for at, value in samples if now - at <= 120]
+            samples = [samples[0], (now, pct)] if samples else [(now, pct)]
         if now >= next_update:
             phase = load.get("phase") or "starting"
             eta = estimate_eta(samples, now, pct)
-            turn.push(loading_chunk(turn.id, model_id, "clustered", phase, pct, eta, text=loading_line(phase, pct, eta)))
+            key = (phase, int(pct) if pct is not None else None)
+            show = key != shown[0] or now - shown[1] >= LINE_REPEAT_SECONDS
+            if show:
+                shown[:] = [key, now]
+            turn.push(loading_chunk(turn.id, model_id, "clustered", phase, pct, eta, text=loading_line(phase, pct, eta) if show else ""))
             next_update = now + LOAD_UPDATE_SECONDS
         if now - started >= timeout:
             raise aiapi.AIError("Timed out waiting for the split model to load.", 504)
@@ -992,8 +1037,10 @@ def register(ctx, args):
                 payload["tools"] = fitted_tools
             if payload.get("max_tokens") or report:
                 payload["max_tokens"] = fitted_max
-        if streaming and body.get("return_progress") is True and target == "split":
-            payload["return_progress"] = True   # llama.cpp's prompt-reading progress, for streaming clients
+        own_progress = streaming and body.get("return_progress") is True and target == "split"
+        show_reading = streaming and target == "split" and not own_progress
+        if own_progress or show_reading:
+            payload["return_progress"] = True   # llama.cpp's prompt-reading progress (raw for a client that asked; else a line)
         # OpenAI Chat Completions defaults to JSON unless the caller explicitly requests streaming.
         if not streaming:
             return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
@@ -1023,7 +1070,8 @@ def register(ctx, args):
                 if box.get("gone"):
                     raise aiapi.AIError("The client went away.", 499)
                 turn.finish(aiapi.pump_stream(turn, conn, resp, lambda: backend.cut_message(target) if hasattr(backend, "cut_message") else
-                                              "The model stopped in the middle of its answer: the connection to it ended early."))
+                                              "The model stopped in the middle of its answer: the connection to it ended early.",
+                                              transform=prompt_reader(turn.id, requested_model) if show_reading else None))
             except aiapi.AIError as e:
                 turn.push({"error": {"message": str(e), "type": "model", "code": getattr(e, "code", 502)}})
                 turn.finish("error", str(e))
