@@ -15,15 +15,24 @@ In:
   {"type": "permission_reply", "id": "...", "decision": "allow|deny", "scope": "once|session|project", "feedback": ""}
   {"type": "ask_reply", "id": "...", "answers": {...}}      {"type": "plan_reply", "id": "...", "decision": "auto|ask|no"}
   {"type": "command", "name": "compact|clear|mode|max_tokens|model", "arg": "..."}
+
+Remote tools (--remote-tools Read,Bash,...): those tools don't run here. Out: remote_tool {id, name, input};
+in: {"type": "remote_result", "id": "...", "output": "...", "is_error": false, "summary": ""}. No answer in 180 s = an error.
 """
 import json
 import queue
+import time
 import sys
 import threading
 import uuid
 
 from . import __version__, util
 from .frontend import Frontend
+from .tools.base import Result
+
+REMOTE_WAIT = 180
+# Tools that touch files or run code: with --remote-tools, any of these not run remotely is removed (nothing falls back to this machine).
+LOCAL_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep", "Bash", "BashOutput", "KillShell", "Python", "NotebookEdit", "Terminal"}
 
 
 class JsonFrontend(Frontend):
@@ -53,6 +62,35 @@ class JsonFrontend(Frontend):
             q = self.waiters.get(msg.get("id"))
         if q is not None:
             q.put(msg)
+
+    def remote_tool(self, name, args, ctx):
+        """Hand a tool call to the client (the dashboard passes it to the user's nodeyard-bridge) and wait for its answer."""
+        rid = uuid.uuid4().hex[:12]
+        q = queue.Queue()
+        with self.lock:
+            self.waiters[rid] = q
+        self.emit({"type": "remote_tool", "id": rid, "name": name, "input": {k: v for k, v in args.items() if not k.startswith("_")}})
+        end = time.time() + REMOTE_WAIT
+        try:
+            while True:
+                if ctx is not None and ctx.interrupted():
+                    return Result("Stopped.", error=True, summary="Stopped")
+                left = end - time.time()
+                if left <= 0:
+                    return Result("Your computer didn't answer in time. Is nodeyard-bridge running?", error=True, summary="No answer")
+                try:
+                    r = q.get(timeout=min(0.5, left))
+                    break
+                except queue.Empty:
+                    continue
+        finally:
+            with self.lock:
+                self.waiters.pop(rid, None)
+        out = str(r.get("output") or "")
+        err = bool(r.get("is_error"))
+        first = out.strip().splitlines()[0][:80] if out.strip() else ""
+        summary = str(r.get("summary") or "")[:120] or ("Failed: " + first if err else "Done on your computer")
+        return Result(out, error=err, summary=summary, preview=out.splitlines()[:6])
 
     def on_text(self, delta):
         self.emit({"type": "text", "delta": delta})
@@ -154,7 +192,16 @@ def make_emitter(stream=None):
     return emit
 
 
-def serve(app, window):
+def _remote_setup(ag, remote):
+    if not remote:
+        return
+    ag.ctx.remote_tools = set(remote)
+    for name in list(ag.tools):
+        if name in LOCAL_TOOLS and name not in remote:
+            del ag.tools[name]
+
+
+def serve(app, window, remote=None):
     """Run until stdin closes: one conversation, driven by JSON commands."""
     emit = make_emitter()
     app.settings.data["web"] = dict(app.settings.data.get("web") or {}, via="local")   # (this IS the server: no detour)
@@ -164,6 +211,8 @@ def serve(app, window):
     ag.fe = fe
     ag.ctx.frontend = fe
     fe.agent = ag
+    fe.remote = list(remote or [])
+    _remote_setup(ag, fe.remote)
     inbox = queue.Queue()
 
     def reader():
@@ -175,7 +224,7 @@ def serve(app, window):
             t = msg.get("type")
             if t == "interrupt":
                 ag.interrupt()
-            elif t in ("permission_reply", "ask_reply", "plan_reply"):
+            elif t in ("permission_reply", "ask_reply", "plan_reply", "remote_result"):
                 fe.reply(msg)
             else:
                 inbox.put(msg)
@@ -215,6 +264,7 @@ def command(app, ag, fe, msg):
         ag.fe = fe
         ag.ctx.frontend = fe
         fe.agent = ag
+        _remote_setup(ag, getattr(fe, "remote", None))
         fe.info("New conversation.")
     elif name == "mode":
         if arg in ("default", "acceptEdits", "plan"):

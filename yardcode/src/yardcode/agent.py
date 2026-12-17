@@ -472,8 +472,12 @@ class Agent:
                 return self._tool_msg(call, res.text)
 
         ctx.progress = (lambda line: fe.tool_progress(cid, line))
+        remote = getattr(ctx, "remote_tools", None)
         try:
-            res = tool.run(args, ctx)
+            if remote and tool.name in remote and hasattr(fe, "remote_tool"):
+                res = fe.remote_tool(tool.name, args, ctx)   # runs on the user's own computer, not here
+            else:
+                res = tool.run(args, ctx)
         except ToolError as e:
             res = Result(str(e), error=True, summary="Failed")
         except KeyboardInterrupt:
