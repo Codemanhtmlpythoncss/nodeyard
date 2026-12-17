@@ -14,6 +14,7 @@
     tab: store.get("ai.tab", "chat"), targets: null, targetsAt: 0, ollama: null, ollamaAt: 0, disk: null, diskAt: 0, diskErr: "", chats: [], cur: null, stream: null,
     search: { q: "", sort: "downloads", results: null, loading: false, error: "", files: {}, open: "" }, key: "", useKey: false, locked: false,
     attach: [], bridge: null, bridgePair: null, bridgeLoading: false, bridgeTimer: null,
+    agentPrompt: null, agentPromptLoading: false,
   };
   const DEFAULT_CHAT_SETTINGS = { system: "", temperature: 0.7, max_tokens: 1024, compress: "auto", web: false, skills_auto: true, autofix: false, files: "ask", context_length: 8192, context_max: false };
   function chatDefaults() {
@@ -511,6 +512,7 @@
     const permChip = A.perm ? raw('<button class="chip btnlike ' + (A.perm.mode === "all" ? "bad" : A.perm.mode === "auto" ? "warn" : "") + '" data-ai-tab-link="permissions" title="What the AI may do without asking">' + esc(PERM_LABEL[A.perm.mode]) + "</button>") : "";
     const modelChip = A.targets && A.targets.targets.length ? chip(plural(A.targets.targets.filter((t) => t.ready).length, "model") + " ready", "good") : (sp ? chip(sp.loaded === false ? "model unloaded" : sp.download === "running" ? "downloading" : "model loading" + (sp.load && sp.load.phase === "loading" ? " " + sp.load.pct.toFixed(0) + "%" : ""), "warn") : chip("no models running"));
     if (!A.search && !A.searchLoading) loadSearch();
+    if (!A.agentPrompt && !A.agentPromptLoading) loadAgentPrompt();
     const searchChip = searchOff() ? raw('<button class="chip btnlike warn" data-ai-tab-link="permissions" title="The AI answers without searching the web">web search off</button>') : "";
     setHTML($("#ai-status"), html`${permChip} ${searchChip} ${modelChip}`);
   }
@@ -2115,6 +2117,18 @@
     catch (e) { toast("Couldn't reach the dashboard server."); }
     refreshTab();
   }
+  async function loadAgentPrompt() {
+    A.agentPromptLoading = true;
+    let loaded = false;
+    try { const r = await getJSON("/api/ai/agentprompt"); if (r.ok) { A.agentPrompt = r; loaded = true; } } catch (e) { /* signed out */ }
+    A.agentPromptLoading = false;
+    if (loaded && S.view === "ai") refreshTab();
+  }
+  async function setAgentPrompt(mode) {
+    try { const r = await postJSON("/api/ai/agentprompt", { mode }); if (r.ok) { A.agentPrompt = r; toast("Agent prompts: " + (mode === "off" ? "as sent" : mode) + "."); } else toast(r.error || "Couldn't change it."); }
+    catch (e) { toast("Couldn't reach the dashboard server."); }
+    refreshTab();
+  }
   async function setPerm(mode) {
     if (mode === "all") {
       const ok = await dialog("Let the AI do anything?", html`<p style="margin-top:0">It will run any command and change any file on your computer without asking first, including deleting things. Only your deny rules stop it.</p>
@@ -2146,7 +2160,12 @@
       <div class="perm-grid mt">${(() => { const m = (A.search && A.search.mode) || "auto", o = (mode, title, sub) => html`<button class="perm-opt ${m === mode ? "on" : ""}" data-ai="search-set" data-mode="${mode}" aria-pressed="${m === mode}">
         <div class="row" style="gap:8px;align-items:center"><span class="perm-radio"></span><b>${title}</b>${m === mode ? chip("in use", "good") : ""}</div><div class="muted small" style="margin-top:4px">${sub}</div></button>`;
         return html`${o("auto", "Automatic", "It may search when it helps (and when a chat asks it to search first).")}${o("off", "Off", "It answers from the conversation, your files and what the model already knows, and says so when it can't check something current.")}`; })()}</div>
-      <p class="faint small mt">For one message only, type <span class="mono">/nosearch</span> before it. <span class="mono">/search on</span> or <span class="mono">/search off</span> changes this setting from the chat.</p></div>`);
+      <p class="faint small mt">For one message only, type <span class="mono">/nosearch</span> before it. <span class="mono">/search on</span> or <span class="mono">/search off</span> changes this setting from the chat.</p></div>
+      <div class="card mt"><h3 style="margin:0">Agent prompts</h3>
+      <div class="muted small mt">For apps using the API (Hermes and others). A smaller prompt is read faster: the first reply comes sooner.</div>
+      <div class="perm-grid mt">${(() => { const m = (A.agentPrompt && A.agentPrompt.mode) || "lean", o = (mode, title, sub) => html`<button class="perm-opt ${m === mode ? "on" : ""}" data-ai="agentprompt-set" data-mode="${mode}" aria-pressed="${m === mode}">
+        <div class="row" style="gap:8px;align-items:center"><span class="perm-radio"></span><b>${title}</b>${m === mode ? chip("in use", "good") : ""}</div><div class="muted small" style="margin-top:4px">${sub}</div></button>`;
+        return html`${o("off", "As sent", "The app's prompt goes to the model unchanged (only cut if it doesn't fit).")}${o("lean", "Lean", "Shorter tool descriptions and tidied whitespace. Same behaviour, faster first reply.")}${o("tight", "Tight", "Also drops parameter descriptions and cuts a very long system prompt to its start and end. Fastest, but the agent may follow its own instructions less well.")}`; })()}</div></div>`);
   }
 
   // ------------------------------------------------------------------ recommended
@@ -2477,6 +2496,7 @@
     else if (a === "rec-refresh") loadRecommended(true);
     else if (a === "perm-set") setPerm(el.dataset.mode);
     else if (a === "search-set") setSearch(el.dataset.mode);
+    else if (a === "agentprompt-set") setAgentPrompt(el.dataset.mode);
     else if (a === "rec-files") { A.search.q = el.dataset.repo; A.search.results = null; A.search.open = ""; selectTab("search"); runSearch().then(() => showFiles(el.dataset.repo)); }
     else if (a === "reveal-key") { try { const r = await postJSON("/api/ai/reveal-key", {}); if (r.ok) { A.key = r.key; A.useKey = true; renderApi(); } else toast(r.error || "Couldn't read the key."); } catch (err) { /* signed out */ } }
     else if (a === "use-key") { A.useKey = el.checked; renderApi(); }

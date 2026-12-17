@@ -32,6 +32,7 @@ import threading
 import time
 
 import aiapi
+import agentprompt
 import aisearch
 import ctxfit
 import turns
@@ -1023,6 +1024,11 @@ def register(ctx, args):
                     start_later = lambda: prepare_chat_target(backend, asked, body, describe(backend)[0])[1]
             except aiapi.AIError as e:
                 return openai_error(h, str(e), getattr(e, "code", 502))
+        # Settings › Agent prompts: a smaller prompt is read sooner (minutes on a cluster of small machines).
+        shrunk, shrunk_tools, _saved = agentprompt.shrink(payload["messages"], payload.get("tools"), agentprompt.mode(ctx))
+        payload["messages"] = shrunk
+        if shrunk_tools is not None and "tools" in payload:
+            payload["tools"] = shrunk_tools
         if target == "split":
             # Agents are told the window is ctxfit.AGENT_WINDOW; make this request fit the one really loaded.
             split = split_state(backend) or {}
