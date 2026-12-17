@@ -33,6 +33,7 @@ import time
 
 import aiapi
 import aisearch
+import ctxfit
 import turns
 
 PREFIX = "/api/v1/"
@@ -237,9 +238,11 @@ def loading_line(phase, pct, eta):
     where = {"ready": "ready", "starting": "starting up", "loading": "loading"}.get(phase, phase or "loading")
     if phase == "ready":
         return "✅ Model ready.\n"
-    pctstr = ("%d%%" % int(pct)) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else "…"
+    known = isinstance(pct, (int, float)) and not isinstance(pct, bool)
+    pctstr = ("%d%%" % int(pct)) if known else "…"
+    bar = (" " + "▓" * int(max(0, min(100, pct)) // 10) + "░" * (10 - int(max(0, min(100, pct)) // 10))) if known else ""
     etastr = (", ~%ds left" % int(eta)) if eta else ""
-    return "⏳ Loading model (%s, %s%s)…\n" % (where, pctstr, etastr)
+    return "⏳ Loading model%s (%s, %s%s)…\n" % (bar, where, pctstr, etastr)
 
 
 def loading_chunk(turn_id, model_id, backend, phase, pct, eta, text=""):
@@ -662,16 +665,19 @@ def register(ctx, args):
             meta = {"backend": backend_name, "ready": bool(target.get("ready")),
                     "loaded": loaded, "state": state, "target": model_id}
             entry = {"id": display_id, "object": "model", "created": 0, "owned_by": "nodeyard", "nodeyard": meta}
-            # Advertise the loaded context so OpenAI clients (e.g. Hermes) can budget the
-            # conversation and compress before they overflow it, instead of dead-ending.
-            if kind == "split" and state in ("ready", "loading", "stale"):
+            # Agents (Hermes needs 64K) are told ctxfit.AGENT_WINDOW: every request is fitted into the window really
+            # loaded (shorter tool text, old turns left out), so a small context still works. The real one is in meta.
+            if kind in ("split", "clustered"):
                 try:
-                    ctx = int(split.get("ctx") or 0)
+                    ctx = int(split.get("ctx") or 0) if kind == "split" else 0
                 except (TypeError, ValueError):
                     ctx = 0
                 if ctx:
-                    meta["context_length"] = ctx
-                    entry["context_length"] = ctx
+                    meta["real_context_length"] = ctx
+                window = max(ctx, ctxfit.AGENT_WINDOW)
+                meta["context_length"] = window
+                entry["context_length"] = window
+                entry["max_model_len"] = window
             openai_models.append(entry)
         # Keep Nodeyard's inventory fields for existing clients while also satisfying
         # OpenAI-compatible clients (including Hermes) that read /models -> data[].
@@ -770,8 +776,9 @@ def register(ctx, args):
         messages = body.get("messages")
         if not target:
             return openai_error(h, "Choose a model from /api/v1/models.", 400)
-        if not isinstance(messages, list) or not 1 <= len(messages) <= 200:
-            return openai_error(h, "Send between 1 and 200 messages.", 400)
+        if not isinstance(messages, list) or not 1 <= len(messages) <= 4000:
+            return openai_error(h, "Send between 1 and 4000 messages.", 400)
+        messages = ctxfit.strip_loading([m for m in messages if isinstance(m, dict)] or messages)
         streaming = body.get("stream", False)
         if not isinstance(streaming, bool):
             return openai_error(h, "stream must be true or false.", 400)
@@ -862,8 +869,8 @@ def register(ctx, args):
         if isinstance(tool_choice, dict) and "name" in tool_choice and "function" not in tool_choice:
             tool_choice = {"type": "function", "function": {"name": tool_choice["name"]}}
         if tools is not None:
-            if not isinstance(tools, list) or not 1 <= len(tools) <= 64:
-                return openai_error(h, "Send between 1 and 64 function tools.", 400)
+            if not isinstance(tools, list) or not 1 <= len(tools) <= 256:
+                return openai_error(h, "Send between 1 and 256 function tools.", 400)
             clean_tools, tool_names = [], set()
             for item in tools:
                 if not isinstance(item, dict) or item.get("type") != "function" or not isinstance(item.get("function"), dict):
@@ -880,8 +887,8 @@ def register(ctx, args):
                     clean_fn["strict"] = fn["strict"]
                 clean_tools.append({"type": "function", "function": clean_fn})
                 tool_names.add(name)
-            if len(json.dumps(clean_tools, ensure_ascii=False).encode("utf-8")) > 128 * 1024:
-                return openai_error(h, "The function tool schemas exceed the 128 KiB limit.", 413)
+            if len(json.dumps(clean_tools, ensure_ascii=False).encode("utf-8")) > 512 * 1024:
+                return openai_error(h, "The function tool schemas exceed the 512 KiB limit.", 413)
             if not search_ok:
                 clean_tools = [tool for tool in clean_tools if tool["function"]["name"] not in aisearch.WEB_CHAT_TOOLS]
                 tool_names = {tool["function"]["name"] for tool in clean_tools}
@@ -911,6 +918,19 @@ def register(ctx, args):
                 wait_for_split = not (split.get("ready") and not split.get("stale"))
             except aiapi.AIError as e:
                 return openai_error(h, str(e), getattr(e, "code", 502))
+        if target == "split":
+            # Agents are told the window is ctxfit.AGENT_WINDOW; make this request fit the one really loaded.
+            split = split_state(backend) or {}
+            try:
+                n_ctx = int(body.get("ctx") or body.get("context_length") or split.get("ctx") or 8192) if load_job else int(split.get("ctx") or 8192)
+                fitted, fitted_tools, fitted_max, report = ctxfit.fit(payload["messages"], payload.get("tools"), n_ctx, payload.get("max_tokens") or 0)
+            except (TypeError, ValueError) as e:
+                return openai_error(h, str(e), 400)
+            payload["messages"] = fitted
+            if fitted_tools is not None and "tools" in payload:
+                payload["tools"] = fitted_tools
+            if payload.get("max_tokens") or report:
+                payload["max_tokens"] = fitted_max
         if streaming and body.get("return_progress") is True and target == "split":
             payload["return_progress"] = True   # llama.cpp's prompt-reading progress, for streaming clients
         # OpenAI Chat Completions defaults to JSON unless the caller explicitly requests streaming.
