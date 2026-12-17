@@ -20,7 +20,7 @@ CHARS_PER_TOKEN = 3.0
 FILL = 0.7                 # when turns must go, drop down to this share of the room (room to grow before the next cut)
 MIN_REPLY = 512
 NOTE = "[Nodeyard: %d earlier messages were left out so the conversation fits the model's memory.]"
-LOADING_PREFIXES = ("⏳ Loading model", "✅ Model ready.")
+LOADING_PREFIXES = ("⏳ Loading model", "⏳ Reading the prompt", "✅ Model ready.")
 
 
 def tokens(obj):
