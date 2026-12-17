@@ -14,6 +14,7 @@ and need that sign-in.
 import argparse
 import collections
 import hashlib
+import html
 import http.cookies
 import importlib.util
 import itertools
@@ -42,6 +43,30 @@ from httpcache import COMPRESSIBLE, GZIP_MIN, STATIC, gunzip_bytes, gzip_bytes  
 
 HISTORY_POINTS = 720  # an hour at the default 5 s
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+
+_TS_IP = []
+
+
+def tailnet_ip(addrs):
+    """The first Tailscale IPv4 address the dashboard listens on, or this machine's (when it listens on all), or ''."""
+    for a in addrs:
+        try:
+            if ipaddress.ip_address(a) in TAILNET:
+                return a
+        except ValueError:
+            continue
+    if "0.0.0.0" not in addrs:
+        return ""
+    if not _TS_IP:
+        import subprocess
+        try:
+            out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=3).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            out = []
+        _TS_IP.append(next((x for x in out if tailnet_ip([x])), ""))
+    return _TS_IP[0]
 NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 MAX_BODY = 1024 * 1024
 SKIP_SECONDS = 5   # how long to wait for the rest of a body nobody read before closing the connection
@@ -509,7 +534,33 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if peer in ("127.0.0.1", "::1"):
             return False   # the public dashboard / control API: their own checks apply
+        if self._tailnet_hop():
+            return True
         self._json({"ok": False, "error": "Not found."}, 404)
+        return True
+
+    def _tailnet_hop(self):
+        """A browser that reached the tailnet name through Funnel is nearly always Safari with iCloud Private Relay:
+        it looks NAME.ts.net up outside the tailnet. Send it on to this machine's own tailnet address and port, which
+        needs no public DNS and which Private Relay leaves alone (it only carries ports 80 and 443). A stranger gets
+        the same page and can't open the address (it only exists inside the tailnet). API calls still get the 404."""
+        req = getattr(self, "path", "") or "/"
+        if "text/html" not in self.headers.get("Accept", "") or self.command not in ("GET", "HEAD") or req.startswith("/api/"):
+            return False
+        port = int(getattr(self.ctx, "port", 0) or 0)
+        ip = tailnet_ip(getattr(self.ctx, "listen_addrs", []) or [])
+        if not ip or not port:
+            return False
+        path = req if req.startswith("/") and not req.startswith("//") else "/"
+        url = "http://%s:%d%s" % (ip, port, path)
+        safe = html.escape(url, quote=True)
+        page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                "<meta http-equiv=refresh content='0;url=%s'><title>Nodeyard</title>"
+                "<body style='font:16px system-ui;background:#1b1630;color:#eee;padding:2em'>"
+                "<p>Opening your dashboard on the tailnet&hellip;</p><p><a style='color:#9cf' href='%s'>%s</a></p>"
+                "<p style='color:#aaa'>This browser reached the public address (Safari's iCloud Private Relay does this), "
+                "so it is sent to the tailnet one instead.</p>") % (safe, safe, safe)
+        self._send(200, page, "text/html; charset=utf-8", {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         return True
 
     def do_GET(self):

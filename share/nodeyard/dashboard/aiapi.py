@@ -52,9 +52,28 @@ CHAT_IMAGE_RE = re.compile(r"^data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/]*=
 CHAT_TOOL_NAMES = frozenset(("browser_search", "browser_open", "computer_read_screen", "computer_click",
                             "computer_set_text", "computer_press_key", "computer_open_app",
                             "page_open", "page_read", "page_click", "page_type", "page_back", "page_console", "page_snapshot"))
-CHAT_TOOL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
+CHAT_TOOL_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,200}$")
 CHAT_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NOT_REACHED_RE = re.compile(r"^\s+([a-z0-9][-a-z0-9.]*): not reached\b")
+
+
+def _openai_shapes(message):
+    """Newer OpenAI message shapes agents send, as the plain ones below: the developer role is a system message;
+    text-part lists on system, assistant and tool messages become one string; empty tool_calls lists go."""
+    m = dict(message)
+    if m.get("role") == "developer":
+        m["role"] = "system"
+    content = m.get("content")
+    if m.get("role") in ("system", "assistant", "tool") and isinstance(content, list) and all(
+            isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text") for p in content):
+        m["content"] = "".join(str(p.get("text") or "") for p in content)
+    if m.get("tool_calls") in ([], None):
+        m.pop("tool_calls", None)
+    if m.get("role") == "assistant" and m.get("content") is None and "tool_calls" not in m:
+        m["content"] = ""
+    if m.get("role") == "tool" and m.get("content") is None:
+        m["content"] = ""
+    return m
 
 
 def clean_chat_messages(messages, allow_custom_tools=False):
@@ -65,6 +84,8 @@ def clean_chat_messages(messages, allow_custom_tools=False):
     """
     clean, text_chars, image_bytes, image_count = [], 0, 0, 0
     for message in messages:
+        if allow_custom_tools and isinstance(message, dict):
+            message = _openai_shapes(message)
         if not isinstance(message, dict) or message.get("role") not in ("system", "user", "assistant", "tool"):
             raise ValueError("Each message needs a role and text.")
         role, content = message["role"], message.get("content")
@@ -82,7 +103,9 @@ def clean_chat_messages(messages, allow_custom_tools=False):
             continue
         calls = message.get("tool_calls")
         if calls is not None:
-            if role != "assistant" or not isinstance(calls, list) or not 1 <= len(calls) <= 8 or content not in (None, ""):
+            most = 64 if allow_custom_tools else 8   # agents (Hermes) may call many tools at once and say something too
+            if (role != "assistant" or not isinstance(calls, list) or not 1 <= len(calls) <= most
+                    or content not in (None, "") and not (allow_custom_tools and isinstance(content, str))):
                 raise ValueError("That model tool request isn't valid.")
             normalized = []
             for call in calls:
@@ -93,6 +116,8 @@ def clean_chat_messages(messages, allow_custom_tools=False):
                 if (call.get("type") != "function" or not isinstance(cid, str) or not CHAT_TOOL_ID_RE.fullmatch(cid)
                         or not isinstance(name, str) or (not CHAT_TOOL_NAME_RE.fullmatch(name) if allow_custom_tools else name not in CHAT_TOOL_NAMES) or not isinstance(args, str) or len(args) > 20000):
                     raise ValueError("That model tool request isn't valid.")
+                if allow_custom_tools and not args.strip():
+                    args = "{}"
                 try:
                     parsed = json.loads(args)
                 except ValueError:
@@ -100,6 +125,8 @@ def clean_chat_messages(messages, allow_custom_tools=False):
                 if not isinstance(parsed, dict):
                     raise ValueError("That model tool request has invalid arguments.")
                 normalized.append({"id": cid, "type": "function", "function": {"name": name, "arguments": args}})
+            if isinstance(content, str):
+                text_chars += len(content)
             clean.append({"role": "assistant", "content": content, "tool_calls": normalized})
             continue
         if isinstance(content, str):
