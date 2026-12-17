@@ -63,7 +63,7 @@ PUBLIC_API = {
     "GET": ("/api/v1/status", "/api/v1/targets", "/api/v1/models", "/api/v1/jobs"),
     "POST": ("/api/v1/chat/completions", "/api/v1/models/load", "/api/v1/models/unload"),
 }
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "
        "connect-src 'self'; frame-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 # Voice chat needs the microphone; nothing here needs the rest.
 PERMISSIONS = "camera=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), microphone=(self), fullscreen=(self)"
@@ -517,7 +517,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         u = urllib.parse.urlparse(self.path)
         path, q = u.path, urllib.parse.parse_qs(u.query)
-        if not self._gate(public=path in PUBLIC_FILES or path in ("/api/health", "/api/auth")):
+        bridge_bearer_get = path == "/api/ai/bridge/poll"
+        if not bridge_bearer_get and not self._gate(public=path in PUBLIC_FILES or path in ("/api/health", "/api/auth")):
             return
         srv = self.ctx
         try:
@@ -670,9 +671,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urllib.parse.urlparse(self.path).path
         srv = self.ctx
+        self.v1_bearer = False
         if path == "/api/login":
             return self._login()
-        if not self._gate():
+        bridge_bearer_post = path in ("/api/ai/bridge/claim", "/api/ai/bridge/result")
+        if not bridge_bearer_post and not self._gate():
             return
         if path == "/api/logout":
             if not self._csrf_ok():
@@ -688,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
         fn = srv.post_routes.get(path)
         if fn is None:
             return self._json({"ok": False, "error": "Nothing here accepts that kind of request."}, 405, {"Allow": "GET, HEAD"})
-        if not (self.v1_bearer or self._csrf_ok()):   # (a key in the header can't be forged by another site)
+        if not (bridge_bearer_post or self.v1_bearer or self._csrf_ok()):   # bearer bridge requests have their own token check
             return
         body = self._body(srv.post_limits.get(path, MAX_BODY), gzipped=self.v1_bearer)
         if body is None:
@@ -869,6 +872,8 @@ def main():
         aiapi.register(ctx, a)
         import controlapi
         controlapi.register(ctx, a)
+        import bridgeapi
+        bridgeapi.register(ctx, a)
         import agentapi
         agentapi.register(ctx, a)
         import chatsapi

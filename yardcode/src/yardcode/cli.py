@@ -69,6 +69,7 @@ def build_parser():
     p.add_argument("--no-session", action="store_true", help="don't save this conversation")
     p.add_argument("--cwd", help="work in this folder")
     p.add_argument("--serve-json", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--remote-tools", default="", help=argparse.SUPPRESS)   # with --serve-json: these tools run on the client's computer
     p.add_argument("-V", "--version", action="store_true", help="show the version")
     return p
 
@@ -129,7 +130,7 @@ def main(argv=None):
     if a.serve_json:
         from . import serve
         window = app.discover()
-        serve.serve(app, window)
+        serve.serve(app, window, remote=[t for t in a.remote_tools.split(",") if t.strip()])
         return 0
 
     if a.print_mode or not (sys.stdin.isatty() and sys.stdout.isatty()):

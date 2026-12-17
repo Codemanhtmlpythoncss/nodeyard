@@ -160,6 +160,11 @@ The **AI** page has four tabs.
 Chat goes from the dashboard server to the model's own API; the server API key
 never reaches your browser unless you press *Reveal* in Settings.
 
+Files, Python and chat code run on your computer through `nodeyard-bridge`.
+Open **AI > Permissions > Your computer**. Download `nodeyard-bridge.py`, click
+**Pair this computer**, then run the copied command in a terminal on that
+computer. Leave `nodeyard-bridge` running while you use those tools.
+
 ### No API key on your own network
 
 With the model gate (`sudo nodeyard ai gate install`, see [AI workloads](ai.md))
