@@ -13,6 +13,7 @@ import re
 import socket
 import ssl
 import subprocess
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
@@ -21,7 +22,10 @@ from html.parser import HTMLParser
 from .. import net, util
 from .base import Result, Tool, ToolError, need
 
-UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36 yardcode/0.1"
+# An honest agent: Bing, DuckDuckGo and Wikipedia block a fake browser string from a script (a JS challenge, a 202 bot
+# page, a 429), but answer this one. WebFetch tries BROWSER_UA once for a site that refuses it.
+UA = "yardcode/0.1 (+https://github.com/Codemanhtmlpythoncss/nodeyard)"
+BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 MAX_BYTES = 3 * 1024 * 1024
 
 
@@ -267,6 +271,13 @@ def _via_server(name, args, ctx):
     return proxy(name, args) if proxy is not None else None
 
 
+def _refused(status, body):
+    """Did the site turn this agent away (blocked, rate-limited, or a bot check page)?"""
+    if status in (403, 429):
+        return True
+    return status == 202 and bool(re.search(rb"anomaly|captcha|challenge", body[:20000] or b"", re.I))
+
+
 class WebFetch(Tool):
     name = "WebFetch"
     kind = "net"
@@ -291,6 +302,10 @@ class WebFetch(Tool):
         if not re.match(r"^https?://", url, re.I):
             url = "https://" + url
         status, headers, body, final = http_fetch(url, timeout=_timeout(ctx), allow_private=_allow_private(args, ctx))
+        if _refused(status, body):   # some sites only answer a browser
+            again = http_fetch(url, headers={"User-Agent": BROWSER_UA}, timeout=_timeout(ctx), allow_private=_allow_private(args, ctx))
+            if again[0] < 400:
+                status, headers, body, final = again
         if status >= 400:
             raise ToolError("%s answered %d." % (final[:100], status))
         ctype = headers.get("content-type", "").lower()
@@ -472,6 +487,24 @@ def search_wikipedia(query, n, ctx):
             for r in json.loads(body).get("query", {}).get("search", [])]
 
 
+_STOP = {"the", "and", "for", "with", "what", "how", "who", "why", "when", "where", "does", "is", "are", "was", "of", "to", "in", "on",
+         "a", "an", "or", "vs", "from", "about", "best", "can", "do", "i", "my", "me", "you", "your", "it", "this", "that"}
+
+
+def _words(text):
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()   # (Vigenère matches vigenere)
+    return {w for w in re.findall(r"[a-z0-9]+", text) if w not in _STOP and (len(w) > 1 or w.isdigit())}
+
+
+def relevant(query, results):
+    """The results that share a word with the query (title, snippet or address). A search site that spots a script can answer
+    with unrelated pages (shop front pages for a cipher question); those are dropped so the next engine is tried."""
+    want = _words(re.sub(r"\bsite:\S+", " ", query))
+    if not want:
+        return list(results)
+    return [r for r in results if want & _words("%s %s %s" % (r.get("title", ""), r.get("snippet", ""), r.get("url", "")))]
+
+
 def web_search(query, n, ctx, engine=None):
     """(results, engine used). Tries the configured engine, then the keyless ones in turn."""
     s = ctx.settings
@@ -497,9 +530,10 @@ def web_search(query, n, ctx, engine=None):
         except (ToolError, ValueError, OSError, http.client.HTTPException) as e:
             errors.append("%s: %s" % (name, e))
             continue
-        if res:
-            return res, name
-        errors.append("%s: no results" % name)
+        good = relevant(query, res)
+        if good:
+            return good, name
+        errors.append("%s: %s" % (name, "only unrelated results" if res else "no results"))
     raise ToolError("Web search failed (%s). Check the internet connection, or set search.searxng_url / search.brave_key." % "; ".join(errors[-3:]))
 
 
