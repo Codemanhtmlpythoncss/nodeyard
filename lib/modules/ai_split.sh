@@ -636,11 +636,16 @@ split_node_speed() {
 }
 
 # split_active_fraction -- share of the weights read for each token: 1 for a
-# dense model; for a mixture-of-experts named like "30B-A3B" only the active
-# experts are read (3/30), which is why those models are so much faster.
+# dense model; for a mixture-of-experts only the experts in use are read, which
+# is why those models are so much faster. Read from the GGUF header's tensor
+# table (exact, and works for names with no "A3B" in them, like Qwen3-Coder-Next),
+# cached per file; else guessed from a name like "30B-A3B" (3/30).
 split_active_fraction() {
-    local f="${SPLIT_FILE:-} ${SPLIT_REPO:-}"
-    if [[ "$f" =~ ([0-9]+(\.[0-9]+)?)[Bb]-[Aa]([0-9]+(\.[0-9]+)?)[Bb] ]]; then
+    local f="${SPLIT_FILE:-} ${SPLIT_REPO:-}" fr=""
+    fr="$(split_header_active_fraction 2>/dev/null)" || fr=""
+    if [[ "$fr" =~ ^(0\.[0-9]+|1(\.0+)?)$ ]] && awk -v r="$fr" 'BEGIN { exit !(r > 0.005) }'; then
+        printf '%s\n' "$fr"
+    elif [[ "$f" =~ ([0-9]+(\.[0-9]+)?)[Bb]-[Aa]([0-9]+(\.[0-9]+)?)[Bb] ]]; then
         awk -v t="${BASH_REMATCH[1]}" -v a="${BASH_REMATCH[3]}" 'BEGIN { r = (a + 0.5) / t; if (r > 1) r = 1; printf "%.3f", r }'
     elif [[ "$f" =~ [0-9]+x[0-9]+(\.[0-9]+)?[Bb] ]]; then
         printf '0.300\n' # Mixtral-style 8x7B: 2 of 8 experts plus shared layers
@@ -648,6 +653,29 @@ split_active_fraction() {
         printf '1\n'
     fi
     return 0
+}
+
+# split_header_active_fraction -- the header-based share (see above), from a
+# 6 MiB range request to Hugging Face, kept in a small cache so a re-plan (the
+# dashboard's "Check speed") doesn't fetch it again. Prints nothing on trouble.
+split_header_active_fraction() {
+    [[ -n "${SPLIT_URL:-}" && "${SPLIT_LOCAL:-0}" -ne 1 ]] || return 1
+    [[ -n "${NODEYARD_SPLIT_NO_HEADER:-}" ]] && return 1
+    command -v python3 >/dev/null 2>&1 && [[ -r "${NY_SHARE}/dashboard/ctxplan.py" ]] || return 1
+    local dir key cache tmp fr
+    dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/nodeyard/active"
+    key="$(printf '%s' "$SPLIT_URL" | cksum | cut -d' ' -f1)"
+    cache="${dir}/${key}"
+    if [[ -s "$cache" ]]; then cat "$cache"; return 0; fi
+    tmp="$(mktemp "${TMPDIR:-/tmp}/ny-gguf.XXXXXX" 2>/dev/null)" || return 1
+    local -a auth=()
+    mapfile -t auth < <(split_hf_curl_args)
+    curl -fsSL --max-time 20 -r 0-6291455 "${auth[@]}" "$SPLIT_URL" -o "$tmp" 2>/dev/null || true
+    fr="$(ctxplan_py active --header "$tmp" 2>/dev/null)" || fr=""
+    rm -f "$tmp"
+    [[ -n "$fr" ]] || return 1
+    mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$fr" >"$cache" 2>/dev/null
+    printf '%s\n' "$fr"
 }
 
 # split_best_subset NEED_MiB MAIN_IDX ACTIVE_FRACTION SIZE_MiB FORCED
