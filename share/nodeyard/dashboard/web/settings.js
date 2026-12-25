@@ -23,7 +23,7 @@
     <div class="themes">${THEMES.map(([id, label, c]) => html`<button class="theme-card ${cur === id ? "on" : ""}" data-st="theme" data-theme="${id}" aria-pressed="${cur === id ? "true" : "false"}">
       <div class="sw" style="${c ? "background:" + c[0] : "background:linear-gradient(135deg,#090d1a 50%,#f3f5fb 50%)"}">${c ? raw('<i style="height:34px;background:' + c[1] + ';border:1px solid ' + c[4] + '22"></i><i style="height:24px;background:' + c[2] + '"></i><i style="height:16px;background:' + c[3] + '"></i><span style="margin-left:auto;color:' + c[4] + ';font-weight:700;font-size:15px">Aa</span>') : ""}</div>
       <div class="nm">${label}</div></button>`)}</div>`);
-  const T = { settings: null, doctor: null, doctorBusy: false, newPassword: "" };
+  const T = { settings: null, apikeys: null, apiKeyEditId: null, apiKeySecret: "", doctor: null, doctorBusy: false, newPassword: "" };
 
   // ------------------------------------------------------------------ background picture
   const PRESET_NAMES = { aurora: "Aurora", sunset: "Sunset", ocean: "Ocean", nebula: "Nebula", forest: "Forest", graphite: "Graphite", galaxy: "Galaxy", warp: "Warp", constellation: "Constellation" };
@@ -73,7 +73,15 @@
     // Ignore a slow/out-of-order response (e.g. the one fired on open) if a newer load or a save
     // has happened since — otherwise it would clobber a value you just saved and "put it back".
     const seq = ++loadSeq;
-    try { const r = await getJSON("/api/settings"); if (r.ok && seq === loadSeq) { T.settings = r; store.set("ai.chatDefaults", JSON.stringify(r.chat_defaults || {})); NY.publicAccess = r.public || null; applyBackground(r.background); } } catch (e) { /* signed out */ }
+    const [settingsResult, apiKeysResult] = await Promise.allSettled([getJSON("/api/settings"), getJSON("/api/apikeys")]);
+    if (seq === loadSeq && settingsResult.status === "fulfilled") {
+      const r = settingsResult.value;
+      if (r.ok) { T.settings = r; store.set("ai.chatDefaults", JSON.stringify(r.chat_defaults || {})); NY.publicAccess = r.public || null; applyBackground(r.background); }
+    }
+    if (seq === loadSeq) {
+      const r = apiKeysResult.status === "fulfilled" ? apiKeysResult.value : null;
+      T.apikeys = r && r.ok && Array.isArray(r.keys) && Array.isArray(r.models) && Array.isArray(r.perms) ? r : null;
+    }
     return T.settings;
   }
   loadSettings();
@@ -123,6 +131,7 @@
     const s = T.settings;
     if (!s) return setHTML(el, html`<div class="card"><div class="empty"><div class="spin"></div>Loading settings…</div></div>`);
     const theme = store.get("theme", "auto"), bg = s.background;
+    const apiKeySecret = T.apiKeySecret;
     const appearance = window.NodeyardWindowAppearance ? window.NodeyardWindowAppearance.read() : { transparency: 45, allTransparent: false };
     const d = s.chat_defaults || {};
     const gateNets = s.gate ? s.gate.trusted.join("\n") : "127.0.0.0/8\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n::1/128\nfc00::/7\nfd7a:115c:a1e0::/48";
@@ -198,6 +207,7 @@
         ${s.split ? html`<div class="row wrap" style="gap:8px;margin-top:12px"><button class="btn" data-st="key-adopt">Use the running model's key everywhere</button></div>
           <p class="faint small">If your current key works with the model, this makes it the shared key for the dashboard API and yardcode too. The model stays on that key.</p>` : ""}
         <p class="faint small">Changing it restarts the model's front end (about a minute). Update Nodeyard AI and yardcode to use the new shared key.</p>`)}
+      ${T.apikeys ? apiKeysCard(T.apikeys, apiKeySecret) : ""}
       ${card("Kubernetes", html`
         <p class="muted small" style="margin-top:0">Restart k3s and every nodeyard service on every machine: workers one at a time, then the control node. Running containers keep running; the cluster is out of reach for a minute or two. Machines that are completely offline are skipped. Use it when nodes act stuck, or after an update that didn't take.</p>
         <button class="btn danger" data-st="k8s-restart">Restart Kubernetes…</button>
@@ -235,7 +245,64 @@
   }
   // Split the settings into Main (what most people need regularly) and Accessibility (appearance +
   // advanced/less-used options). Cards are tagged by their title, so no card content is duplicated.
-  const SETTINGS_MAIN = new Set(["Update", "AI chat defaults", "Sign-in", "One shared API key", "Kubernetes", "Public access"]);
+  function apiKeysCard(data, secret) {
+    const keys = data.keys || [], perms = data.perms || [];
+    const editing = keys.find((k) => k.id === T.apiKeyEditId) || null;
+    const models = [...new Set([...(data.models || []), ...(editing && Array.isArray(editing.models) ? editing.models : [])])];   // keep allowed models that aren't downloaded now
+    const modelSet = new Set(editing && Array.isArray(editing.models) ? editing.models : []);
+    const allModels = !editing || !modelSet.size;
+    const keyCount = (n) => Math.max(0, Number(n) || 0).toLocaleString();
+    const usageTokens = (u) => keyCount(((u && u.prompt_tokens) || 0) + ((u && u.completion_tokens) || 0));
+    const limitText = (n, unit) => Number(n) > 0 ? keyCount(n) + unit : "no limit";
+    const keyRows = keys.length ? keys.map((k) => {
+      const usage = k.usage || {}, today = usage.today || {}, total = usage.total || {};
+      const enabledPerms = perms.filter((p) => k.perms && k.perms[p.id]);
+      const modelsText = Array.isArray(k.models) && k.models.length ? k.models.join(", ") : "All models";
+      const lastUsed = Number(k.last_used) > 0 ? fmt.ago(k.last_used) + " ago" : "never";
+      return html`<tr>
+        <td><b>${k.name}</b></td><td class="mono">${k.prefix}…</td><td>${k.disabled ? chip("off") : chip("on", "good")}</td>
+        <td class="wrap">${modelsText}</td>
+        <td class="wrap">${enabledPerms.length ? html`<div class="row wrap" style="gap:4px">${enabledPerms.map((p) => chip(p.label))}</div>` : chip("none")}</td>
+        <td class="wrap">RPM ${limitText(k.limits && k.limits.rpm, "/min")}<br>Requests ${limitText(k.limits && k.limits.rpd, "/day")}<br>Tokens ${limitText(k.limits && k.limits.tpd, "/day")}</td>
+        <td>${keyCount(today.requests)} requests<br>${usageTokens(today)} tokens</td><td>${keyCount(total.requests)} requests<br>${usageTokens(total)} tokens</td>
+        <td>${lastUsed}</td><td><div class="row wrap" style="gap:5px">
+          <button class="btn small" data-st="api-edit" data-id="${k.id}">Edit</button>
+          <button class="btn small" data-st="api-toggle" data-id="${k.id}">${k.disabled ? "Turn on" : "Turn off"}</button>
+          <button class="btn small" data-st="api-reset" data-id="${k.id}">Reset usage</button>
+          <button class="btn small danger" data-st="api-delete" data-id="${k.id}">Delete</button>
+        </div></td>
+      </tr>`;
+    }) : [];
+    const selectedPerms = editing ? editing.perms || {} : { chat: true, list: true };
+    return card("API keys", html`
+      <p class="muted small" style="margin-top:0">The shared key above has full access; named keys only reach the control API (/api/v1) and only what you allow.</p>
+      ${keys.length ? html`<div class="tablewrap"><table class="tbl"><thead><tr><th>Name</th><th>Key</th><th>Status</th><th>Models</th><th>Permissions</th><th>Limits</th><th>Usage today</th><th>Total</th><th>Last used</th><th></th></tr></thead><tbody>${keyRows}</tbody></table></div>` : html`<p class="faint small">No named keys yet.</p>`}
+      ${secret ? html`<div class="cmd mt" style="padding-right:72px"><span class="mono">${secret}</span><button class="btn small" data-copy="${secret}">Copy</button></div><p class="small row wrap" style="color:var(--warn);gap:8px;align-items:center">Copy it now: it is never shown again. <button class="btn small" data-st="api-secret-done">I've copied it</button></p>` : ""}
+      <div class="mt" style="border-top:1px solid var(--line);padding-top:12px">
+        <h4 style="margin:0 0 6px">${editing ? "Edit key" : "New key"}</h4>
+        ${field("Name", html`<input class="input" id="st-api-name" maxlength="60" value="${editing ? editing.name : ""}" placeholder="e.g. Laptop" autocomplete="off">`)}
+        <div class="field-l">Models</div>
+        <div class="checklist">
+          <label class="check"><input type="checkbox" data-st="api-all-models" ${allModels ? raw("checked") : ""}> <span>All models</span></label>
+          ${models.map((id) => html`<label class="check"><input type="checkbox" data-st="api-model" data-model="${id}" ${modelSet.has(id) ? raw("checked") : ""} ${allModels ? raw("disabled") : ""}> <span>${id}</span></label>`)}
+        </div>
+        <div class="field-l">Permissions</div>
+        <div style="display:flex;flex-direction:column;gap:7px">${perms.map((p) => html`<label class="check"><input type="checkbox" data-api-perm="${p.id}" ${selectedPerms[p.id] ? raw("checked") : ""}> <span>${p.label}<span class="faint small" style="display:block">${p.help}</span></span></label>`)}</div>
+        <div class="field-l">Usage limits <span class="faint">(0 = no limit)</span></div>
+        <div class="row wrap" style="gap:12px;align-items:flex-end">
+          ${field("Requests per minute", html`<input class="input" id="st-api-rpm" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.rpm || 0 : 0}" style="width:150px">`)}
+          ${field("Requests per day", html`<input class="input" id="st-api-rpd" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.rpd || 0 : 0}" style="width:150px">`)}
+          ${field("Tokens per day", html`<input class="input" id="st-api-tpd" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.tpd || 0 : 0}" style="width:150px">`)}</div>
+        <div class="row wrap" style="gap:8px"><button class="btn primary" data-st="api-save">${editing ? "Save changes" : "Create key"}</button>${editing ? html`<button class="btn" data-st="api-cancel">Cancel</button>` : ""}</div>
+      </div>`);
+  }
+  function setAPIKeyEntry(entry) {
+    if (!T.apikeys || !entry) return;
+    const keys = T.apikeys.keys || [], at = keys.findIndex((k) => k.id === entry.id);
+    if (at < 0) keys.push(entry); else keys[at] = entry;
+    T.apikeys.keys = keys;
+  }
+  const SETTINGS_MAIN = new Set(["Update", "AI chat defaults", "Sign-in", "One shared API key", "API keys", "Kubernetes", "Public access"]);
   const SETTINGS_ACCESS = new Set(["Themes", "Window appearance", "Background", "Hugging Face", "Dashboard service", "Model gate", "Secure address (https)", "Node agents", "Disk limits", "Cluster name"]);
   function settingsGroupOf(title) {
     if (SETTINGS_MAIN.has(title)) return "main";
@@ -311,6 +378,44 @@
     else if (a === "doc-fix-all") startJob("doctor-fix", {}, () => loadDoctor(true));
     else if (a === "theme") { setTheme(el.dataset.theme); renderSettings(); }
     else if (a === "ctxmax") { const n = $("#st-chat-ctx"); if (n) n.disabled = el.checked; }   // lock the number live when Max context is on
+    else if (a === "api-edit") { T.apiKeyEditId = el.dataset.id; renderSettings(); }
+    else if (a === "api-cancel") { T.apiKeyEditId = null; renderSettings(); }
+    else if (a === "api-secret-done") { T.apiKeySecret = ""; renderSettings(); }
+    else if (a === "api-save") {
+      const allModels = $("[data-st='api-all-models']").checked;
+      const body = {
+        name: $("#st-api-name").value.trim(),
+        models: allModels ? [] : $$('[data-st="api-model"]:checked').map((box) => box.dataset.model),
+        perms: Object.fromEntries($$('[data-api-perm]').map((box) => [box.dataset.apiPerm, box.checked])),
+        limits: { rpm: Math.max(0, +$("#st-api-rpm").value || 0), rpd: Math.max(0, +$("#st-api-rpd").value || 0), tpd: Math.max(0, +$("#st-api-tpd").value || 0) },
+      };
+      const editing = T.apiKeyEditId;
+      const r = editing ? await post("/api/apikeys/update", { id: editing, ...body }) : await post("/api/apikeys/create", body);
+      if (r.ok && r.entry) {
+        setAPIKeyEntry(r.entry);
+        T.apiKeyEditId = null;
+        if (!editing) T.apiKeySecret = r.key || "";
+        toast(editing ? "API key saved." : "API key created.");
+        renderSettings();
+      }
+    } else if (a === "api-toggle") {
+      const key = T.apikeys && T.apikeys.keys.find((k) => k.id === el.dataset.id);
+      if (!key) return;
+      const r = await post("/api/apikeys/update", { id: key.id, disabled: !key.disabled });
+      if (r.ok && r.entry) { setAPIKeyEntry(r.entry); renderSettings(); }
+    } else if (a === "api-reset") {
+      if (!window.confirm("Reset usage for this API key?")) return;
+      const r = await post("/api/apikeys/reset-usage", { id: el.dataset.id });
+      if (r.ok && r.entry) { setAPIKeyEntry(r.entry); renderSettings(); }
+    } else if (a === "api-delete") {
+      if (!window.confirm("Delete this API key? Apps using it will stop working.")) return;
+      const r = await post("/api/apikeys/delete", { id: el.dataset.id });
+      if (r.ok && T.apikeys) {
+        T.apikeys.keys = T.apikeys.keys.filter((k) => k.id !== el.dataset.id);
+        if (T.apiKeyEditId === el.dataset.id) T.apiKeyEditId = null;
+        renderSettings();
+      }
+    }
     else if (a === "chat-defaults") {
       const noLimit = $("#st-chat-nolimit").checked;
       const defaults = {
@@ -418,6 +523,18 @@
     void s;
   });
   document.addEventListener("change", async (e) => {
+    const action = e.target.closest && e.target.closest("[data-st]");
+    if (action && action.dataset.st === "api-all-models") {
+      $$('[data-st="api-model"]').forEach((box) => { box.checked = false; box.disabled = action.checked; });
+      return;
+    }
+    if (action && action.dataset.st === "api-model") {
+      const all = $("[data-st='api-all-models']");
+      if (action.checked) all.checked = false;
+      else if (!$('[data-st="api-model"]:checked')) all.checked = true;
+      $$('[data-st="api-model"]').forEach((box) => { box.disabled = all.checked; });
+      return;
+    }
     if (e.target.id === "st-chat-nolimit") { $("#st-chat-max").disabled = e.target.checked; return; }
     if (e.target.id === "st-all-windows-transparent") {
       if (window.NodeyardWindowAppearance) window.NodeyardWindowAppearance.setAllTransparent(e.target.checked);
