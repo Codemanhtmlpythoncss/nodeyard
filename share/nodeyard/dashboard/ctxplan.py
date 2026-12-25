@@ -200,6 +200,101 @@ def gguf_params(header):
     }
 
 
+# ggml tensor types: (bytes per block, elements per block). Used only for the
+# last tensor, whose size can't come from the gap to the next tensor's offset.
+_GGML_BLOCK = {
+    0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 6: (22, 32), 7: (24, 32),
+    8: (34, 32), 9: (36, 32), 10: (84, 256), 11: (110, 256), 12: (144, 256),
+    13: (176, 256), 14: (210, 256), 15: (292, 256), 16: (66, 256), 17: (74, 256),
+    18: (98, 256), 19: (50, 256), 20: (18, 32), 21: (110, 256), 22: (82, 256),
+    23: (136, 256), 24: (1, 1), 25: (2, 1), 26: (4, 1), 27: (8, 1), 28: (8, 1),
+    29: (56, 256), 30: (2, 1), 34: (54, 256), 35: (66, 256), 39: (17, 32),
+}
+
+
+def gguf_tensors(header):
+    """Return (meta, [(name, n_bytes), ...]) from a GGUF header prefix.
+
+    Reads every metadata key (keeping arch, expert counts and the shape keys) and
+    then the tensor table. Raises GGUFError if the prefix ends before the table does.
+    """
+    if header[:4] != b"GGUF":
+        raise GGUFError("not a GGUF file (bad magic)")
+    version, = struct.unpack_from("<I", header, 4)
+    if version not in (2, 3):
+        raise GGUFError("unsupported GGUF version %d" % version)
+    n_tensors, n_kv = struct.unpack_from("<QQ", header, 8)
+    off = 24
+    meta = {}
+    try:
+        for _ in range(n_kv):
+            (klen,) = struct.unpack_from("<Q", header, off)
+            off += 8
+            key = header[off:off + klen].decode("utf-8", "replace")
+            off += klen
+            (vtype,) = struct.unpack_from("<I", header, off)
+            off += 4
+            if key.startswith("general.") or key.endswith((".expert_count", ".expert_used_count")):
+                value, off = _read_value(header, off, vtype)
+                meta[key] = value
+            else:
+                off = _skip_value(header, off, vtype)
+        infos = []
+        for _ in range(n_tensors):
+            (nlen,) = struct.unpack_from("<Q", header, off)
+            off += 8
+            name = header[off:off + nlen].decode("utf-8", "replace")
+            if len(name.encode("utf-8", "replace")) < nlen:
+                raise GGUFError("tensor table cut short")
+            off += nlen
+            (n_dims,) = struct.unpack_from("<I", header, off)
+            dims = struct.unpack_from("<%dQ" % n_dims, header, off + 4)
+            off += 4 + 8 * n_dims
+            ttype, toff = struct.unpack_from("<IQ", header, off)
+            off += 12
+            elems = 1
+            for d in dims:
+                elems *= d
+            infos.append((name, ttype, toff, elems))
+    except (struct.error, IndexError, OverflowError) as exc:
+        raise GGUFError("header ends before the tensor table does") from exc
+    order = sorted(range(len(infos)), key=lambda i: infos[i][2])
+    sizes = [0] * len(infos)
+    for k, i in enumerate(order):
+        if k + 1 < len(order):
+            sizes[i] = infos[order[k + 1]][2] - infos[i][2]
+        else:
+            blk = _GGML_BLOCK.get(infos[i][1])
+            sizes[i] = (infos[i][3] // blk[1]) * blk[0] if blk else 0
+    return meta, [(infos[i][0], sizes[i]) for i in range(len(infos))]
+
+
+def active_fraction(header):
+    """Share of the weights one token reads: every tensor, except that a
+    mixture-of-experts layer reads only the experts in use (expert_used_count of
+    expert_count) and the input embedding reads one row (when a separate output
+    matrix exists). 1.0 for a dense model. Raises GGUFError if it can't tell.
+    """
+    meta, tensors = gguf_tensors(header)
+    arch = meta.get("general.architecture")
+    n_exp = meta.get("%s.expert_count" % arch) or 0
+    n_used = meta.get("%s.expert_used_count" % arch) or 0
+    total = sum(b for _n, b in tensors)
+    if total <= 0:
+        raise GGUFError("no tensor sizes in header")
+    has_output = any(n == "output.weight" for n, _b in tensors)
+    used = n_used / n_exp if n_exp and 0 < n_used <= n_exp else 1.0
+    active = 0.0
+    for name, nbytes in tensors:
+        if "_exps" in name:          # routed experts (ffn_up_exps, ffn_gate_up_exps, ...)
+            active += nbytes * used
+        elif name == "token_embd.weight" and has_output:
+            continue                 # a lookup: one row per token
+        else:
+            active += nbytes         # attention, shared experts, norms, output
+    return min(1.0, active / total)
+
+
 # ---------------------------------------------------------------------------
 # KV-cache sizing and the "max context for the RAM" solver
 # ---------------------------------------------------------------------------
@@ -335,6 +430,9 @@ def main(argv):
     p = argparse.ArgumentParser(prog="ctxplan", description="Size a split model's context to free RAM.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sa = sub.add_parser("active", help="share of the weights read per token, from a GGUF header")
+    sa.add_argument("--header", required=True)
+
     sp = sub.add_parser("params", help="read attention shape from a GGUF header file")
     sp.add_argument("--header", required=True, help="path to a file holding the GGUF header bytes")
 
@@ -371,6 +469,9 @@ def main(argv):
         with open(path, "rb") as fh:
             return fh.read()
 
+    if args.cmd == "active":
+        print("%.3f" % active_fraction(header_bytes(args.header)))
+        return 0
     if args.cmd == "params":
         print(json.dumps(gguf_params(header_bytes(args.header))))
         return 0
