@@ -914,7 +914,7 @@ def register(ctx, args):
             repo, file = str(body.get("repo", "")), str(body.get("file", ""))
             if not FILE_RE.match(file):
                 raise aiapi.AIError("The file must be a .gguf file name.")
-            h._json({"ok": True, "job": backend.run("download", {"repo": repo, "file": file})})
+            h._json({"ok": True, "job": backend.run("download", {"repo": repo, "file": file, "node": str(body.get("node") or "")})})
         except aiapi.AIError as e:
             fail(h, e)
 

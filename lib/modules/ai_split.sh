@@ -2473,7 +2473,8 @@ Usage: nodeyard ai split download --model owner/repo:file.gguf [--main NODE] [--
 
 Downloads one model file (resumable, sha256-checked) without deploying it.
 Several downloads can run at once, each in its own Job. By default it goes to
-the node with the most free space on its root partition. `ai split deploy`
+the node with the most free space on its root partition (never a cordoned
+one), or the running model's main node. --main NODE picks it. `ai split deploy`
 later uses the file straight away. Progress: nodeyard ai split status
 HELP
 }
@@ -2483,10 +2484,13 @@ ai_split_download() {
     split_parse_flags "$@"
     [[ "$SPLIT_MODEL_AUTO" -eq 0 ]] || ny_usage_error "--model owner/repo:file.gguf is required"
     split_model_info
-    local node="$SPLIT_MAIN" best=-1 name cap used cpu cp arch ready disk
+    local node="$SPLIT_MAIN" best=-1 name cap used cpu cp arch ready disk cordoned
+    # A cordoned node (SchedulingDisabled) can't run the model, so a file there would only have to be copied off again.
+    cordoned=" $(kctl get nodes -o jsonpath='{range .items[?(@.spec.unschedulable==true)]}{.metadata.name}{" "}{end}' 2>/dev/null || true) "
     if [[ -z "$node" ]]; then
         while IFS='|' read -r name cap used cpu cp arch ready disk _; do
             [[ "$ready" == "True" && ("$arch" == amd64 || "$arch" == arm64) && "$disk" =~ ^[0-9]+$ ]] || continue
+            [[ "$cordoned" != *" $name "* ]] || continue
             if ((disk > best)); then
                 best=$disk
                 node="$name"
@@ -2497,7 +2501,7 @@ ai_split_download() {
     if kctl get namespace "$SPLIT_NS" >/dev/null 2>&1; then
         local cur
         cur="$(kctl get namespace "$SPLIT_NS" -o jsonpath='{.metadata.annotations.nodeyard/main}' 2>/dev/null || true)"
-        if [[ -n "$cur" && "$cur" != "$node" && -z "$SPLIT_MAIN" ]]; then
+        if [[ -n "$cur" && "$cur" != "$node" && -z "$SPLIT_MAIN" && "$cordoned" != *" $cur "* ]]; then
             node="$cur" # keep models together on the main node of the running model
         fi
     fi

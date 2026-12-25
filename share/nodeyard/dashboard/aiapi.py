@@ -643,7 +643,13 @@ def build_command(action, p, nodes, key_path):
         repo, file = need("repo", REPO_RE), need("file", FILE_RE)
         if ".." in file or file.startswith("/"):
             raise AIError("Bad file name.")
-        return "Download: " + os.path.basename(file), ["ai", "split", "download", "--model", "%s:%s" % (repo, file)]
+        argv = ["ai", "split", "download", "--model", "%s:%s" % (repo, file)]
+        node = str(p.get("node") or "").strip()
+        if node:
+            if not NODE_RE.match(node) or node not in nodes:
+                raise AIError("No such node.")
+            argv += ["--main", node]
+        return "Download: " + os.path.basename(file) + (" to " + node if node else ""), argv
     if action == "split-rm":
         file = need("file", LOCAL_FILE_RE)
         return "Delete %s from every node" % file, ["ai", "split", "rm", file, "--yes"]

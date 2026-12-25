@@ -38,3 +38,22 @@ class BadInputTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DownloadNode(unittest.TestCase):
+    """The Download button sends the machine to save the file on: it becomes --main."""
+
+    def test_node_goes_to_main(self):
+        import aiapi
+        _t, argv = aiapi.build_command("download", {"repo": "a/b", "file": "m.gguf", "node": "aisrvr"}, {"aisrvr", "debian-1"}, "")
+        self.assertEqual(argv[-2:], ["--main", "aisrvr"])
+
+    def test_no_node_keeps_default(self):
+        import aiapi
+        _t, argv = aiapi.build_command("download", {"repo": "a/b", "file": "m.gguf"}, {"aisrvr"}, "")
+        self.assertNotIn("--main", argv)
+
+    def test_unknown_node_refused(self):
+        import aiapi
+        with self.assertRaises(aiapi.AIError):
+            aiapi.build_command("download", {"repo": "a/b", "file": "m.gguf", "node": "ghost"}, {"aisrvr"}, "")
