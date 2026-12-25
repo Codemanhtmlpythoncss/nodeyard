@@ -95,6 +95,12 @@ def node_bandwidth(n, bench):
     return max(0.5, bw)
 
 
+def usable_memory(nodes):
+    """Free RAM on every machine plus the video memory of the best GPU machine (the model's main server
+    puts its layers on that card; the other machines only lend RAM), as the split planner does."""
+    return sum(m["free"] for m in nodes) + max([m["gpu_free"] for m in nodes] or [0])
+
+
 def machines(state):
     """[{name, free, bw, gpu_free}] for the ready nodes: memory a model can use now (minus 1 GiB) and how fast."""
     out = []
@@ -270,7 +276,7 @@ class Recommender:
                          "others": [self._card(cid, r, o, self._why(cid, o)) for _sc, r, o in scored
                                     if not (pick and pick["name"] == r["entry"][0]) and not (best and best["name"] == r["entry"][0])][:4]})
         return {"categories": cats, "ollama": ollama, "demo": self.demo,
-                "hardware": {"machines": len(nodes), "free": sum(m["free"] for m in nodes), "biggest": max([m["free"] for m in nodes] or [0]),
+                "hardware": {"machines": len(nodes), "free": usable_memory(nodes), "biggest": max([m["free"] + m["gpu_free"] for m in nodes] or [0]),
                              "bandwidth": round(sum(m["bw"] for m in nodes), 1), "gpus": sum(1 for m in nodes if m["gpu_free"])}}
 
     @staticmethod
@@ -321,7 +327,7 @@ class Recommender:
         card["fits"] = bool(runnable)
         if not runnable:
             card["why"] = "Too big for your machines: it needs about %.0f GiB of free memory at %s (you have %.0f GiB)" % (
-                (q4["size"] * 1.07 + GiB) / GiB, q4["quant"], sum(m["free"] for m in machines(self.ctx.store.snapshot().get("state") or {})) / GiB)
+                (q4["size"] * 1.07 + GiB) / GiB, q4["quant"], usable_memory(machines(self.ctx.store.snapshot().get("state") or {})) / GiB)
         return card
 
     @staticmethod

@@ -386,7 +386,11 @@ class DemoAgents:
             "vmstat": {"oom_kill": 0, "pgmajfault": 1204, "pswpin": 0, "pswpout": 0}, "disks": [], "temps": [{"name": "cpu_thermal" if node["arch"] == "arm64" else "x86_pkg_temp", "c": round(temp, 1)}] + ([] if node["arch"] == "arm64" else [
                 {"name": "nvme", "c": round(33 + 6 * cpu_frac + 2 * wave((name, "n"), t, 300, 1), 1)}, {"name": "acpitz", "c": round(temp - 9, 1)}]),
             "power": {}, "counts": {"total": 180 + len(pods) * 4, "running": 2, "sleeping": 170 + len(pods) * 4, "zombie": 0, "threads": 900 + len(pods) * 30}, "files": [2400],
-            "processes": procs[:60], "groups": sorted(groups.values(), key=lambda g: -g["rss"])}
+            "processes": procs[:60], "groups": sorted(groups.values(), key=lambda g: -g["rss"]),
+            # yard-3 has a graphics card, so RAM + VRAM views have something to show
+            "gpu_live": [{"index": 0, "bus": "0000:01:00.0", "name": "NVIDIA GeForce GTX 1050 Ti", "use": round(100 * cpu_frac, 1), "mem_use": 20.0,
+                          "mem_used": 1024 * MiB, "mem_total": 4096 * MiB, "temp_c": round(temp - 6, 1), "power_w": 30.0, "power_limit_w": 75.0,
+                          "clock_mhz": 1320.0, "clock_max_mhz": 1777.0, "fan": 30.0}] if name == "yard-3" else []}
 
     @staticmethod
     def boot_of(name):

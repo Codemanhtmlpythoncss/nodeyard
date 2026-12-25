@@ -134,7 +134,7 @@
     const apiKeySecret = T.apiKeySecret;
     const appearance = window.NodeyardWindowAppearance ? window.NodeyardWindowAppearance.read() : { transparency: 45, allTransparent: false };
     const d = s.chat_defaults || {};
-    const gateNets = s.gate ? s.gate.trusted.join("\n") : "127.0.0.0/8\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n::1/128\nfc00::/7\nfd7a:115c:a1e0::/48";
+    const gateNets = s.gate ? (Array.isArray(s.gate.trusted) ? s.gate.trusted.join("\n") : "") : "127.0.0.0/8\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n::1/128\nfc00::/7\nfd7a:115c:a1e0::/48";
     NY.freshHTML(el, html`${s.demo ? html`<div class="banner">Demo: changes here aren't saved anywhere.</div>` : ""}
       <div class="setsub" id="set-subtabs"><button class="subtab" data-st="tab-main">Main</button><button class="subtab" data-st="tab-access">Accessibility</button></div>
       ${themeCard(theme)}
@@ -236,7 +236,7 @@
         <div class="row wrap" style="gap:8px">${s.agents ? html`<button class="btn" data-st="agent-install">Reinstall</button><button class="btn danger" data-st="agent-remove">Remove</button>` : html`<button class="btn primary" data-st="agent-install">Install</button>`}</div>`)}
       ${card("Disk limits", html`
         <p class="muted small" style="margin-top:0">How full nodeyard may let a node's disk get with models, weight caches and Ollama. Empty = no limit.</p>
-        ${s.nodes.map((n) => html`<div class="row" style="gap:8px;margin:6px 0"><span class="grow">${n.name}</span><input class="input" style="width:90px" type="number" min="1" placeholder="none" data-limit="${n.name}" value="${n.disk_limit || ""}"><span class="muted small">GiB</span><button class="btn small" data-st="limit-set" data-node="${n.name}">Set</button></div>`)}`)}
+        ${(Array.isArray(s.nodes) ? s.nodes : []).map((n) => html`<div class="row" style="gap:8px;margin:6px 0"><span class="grow">${n.name}</span><input class="input" style="width:90px" type="number" min="1" placeholder="none" data-limit="${n.name}" value="${n.disk_limit || ""}"><span class="muted small">GiB</span><button class="btn small" data-st="limit-set" data-node="${n.name}">Set</button></div>`)}`)}
       ${card("Cluster name", html`
         ${field("Name", html`<input class="input" id="st-name" value="${s.cluster_name}" placeholder="homelab" spellcheck="false">`, "Lowercase letters, digits and dashes. Shown in the sidebar after the dashboard restarts.")}
         <button class="btn" data-st="name-set">Save</button>`)}

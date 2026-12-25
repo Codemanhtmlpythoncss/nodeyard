@@ -283,6 +283,7 @@
       keep ? chip("keep loaded", "good") : on || reloadOn ? chip("active", "good") : chip("off"));
   }
   const targetList = () => (A.targets && A.targets.targets) || [];
+  const splitState = () => (S.d && S.d.ai && S.d.ai.split) || null;
   const findTarget = (id) => targetList().find((t) => t.id === id);
 
   // ------------------------------------------------------------------ markdown (everything is escaped first)
@@ -510,7 +511,7 @@
     const sp = S.d && S.d.ai && S.d.ai.split;
     if (!A.perm && !A.permLoading) loadPerms();
     const permChip = A.perm ? raw('<button class="chip btnlike ' + (A.perm.mode === "all" ? "bad" : A.perm.mode === "auto" ? "warn" : "") + '" data-ai-tab-link="permissions" title="What the AI may do without asking">' + esc(PERM_LABEL[A.perm.mode]) + "</button>") : "";
-    const modelChip = A.targets && A.targets.targets.length ? chip(plural(A.targets.targets.filter((t) => t.ready).length, "model") + " ready", "good") : (sp ? chip(sp.loaded === false ? "model unloaded" : sp.download === "running" ? "downloading" : "model loading" + (sp.load && sp.load.phase === "loading" ? " " + sp.load.pct.toFixed(0) + "%" : ""), "warn") : chip("no models running"));
+    const modelChip = A.targets && A.targets.targets.length ? chip(plural(A.targets.targets.filter((t) => t.ready).length, "model") + " ready", "good") : (sp ? chip(sp.loaded === false ? "model unloaded" : sp.download === "running" ? "downloading" : "model loading" + (sp.load && sp.load.phase === "loading" && sp.load.pct != null && Number.isFinite(+sp.load.pct) ? " " + (+sp.load.pct).toFixed(0) + "%" : ""), "warn") : chip("no models running"));
     if (!A.search && !A.searchLoading) loadSearch();
     if (!A.agentPrompt && !A.agentPromptLoading) loadAgentPrompt();
     const searchChip = searchOff() ? raw('<button class="chip btnlike warn" data-ai-tab-link="permissions" title="The AI answers without searching the web">web search off</button>') : "";
@@ -561,7 +562,7 @@
   // (unless you keep them), then the new one loads. No download, no Hugging Face lookup.
   function installed() {
     const seen = {};
-    ((A.disk && A.disk.nodes) || []).forEach((n) => n.items.forEach((it) => {
+    ((A.disk && A.disk.nodes) || []).forEach((n) => (n.items || []).forEach((it) => {
       if (it.kind !== "model") return;
       const m = seen[it.name] || (seen[it.name] = { file: it.name, size: 0, node: n.node, nodes: [], unverified: [] });
       if ((it.bytes || 0) > m.size) { m.size = it.bytes || 0; m.node = n.node; }
@@ -572,7 +573,7 @@
   }
   function refreshModelPick() {
     const sel = $("#ai-model"); if (!sel || document.activeElement === sel) return;
-    const sp = S.d && S.d.ai && S.d.ai.split, running = (sp && sp.model) || "", shown = (A.wanted && A.wanted.file) || running, list = installed(), busy = A.targets && A.targets.busy;
+    const sp = splitState(), running = (sp && sp.model) || "", shown = (A.wanted && A.wanted.file) || running, list = installed(), busy = A.targets && A.targets.busy;
     A.pick = {};
     const state = sp && sp.loaded === false ? "unloaded" : sp && sp.ready ? "running" : "loading";
     const opts = list.map((m) => { A.pick[m.file] = m; return '<option value="' + esc(m.file) + '"' + (m.file === shown ? " selected" : "") + ">" + esc(m.file.replace(/\.gguf$/i, "") + " · " + fmt.bytes(m.size, 1) + " · " + m.node + (m.file === running ? " · " + state : "")) + "</option>"; });
@@ -586,7 +587,7 @@
   }
   // Picking a model only selects it: it is loaded (and waited for) when you send your next message.
   async function pickModel(sel) {
-    const m = A.pick && A.pick[sel.value], sp = S.d.ai && S.d.ai.split, c = curChat();
+    const m = A.pick && A.pick[sel.value], sp = splitState(), c = curChat();
     sel.dataset.sig = ""; sel.blur();
     if (!m) { A.wanted = null; store.set("ai.wanted", ""); refreshModelPick(); refreshChat(); return; }
     if (sp && sp.model === m.file && sp.loaded !== false) {
@@ -624,18 +625,18 @@
     }
     return true;
   }
-  const pendingLoad = (c) => { const sp = S.d && S.d.ai && S.d.ai.split, t = c && findTarget(c.target);
+  const pendingLoad = (c) => { const sp = splitState(), t = c && findTarget(c.target);
     if (A.wanted && wantedStillValid(sp) && (!sp || sp.model !== A.wanted.file || sp.loaded === false)) return A.wanted;
     if (c && c.target && c.target !== "split" && t) return null;
     if (sp && sp.loaded === false) return { file: sp.model, same: true }; return null; };
   async function autoLoad(c, want) {
-    const sp = S.d.ai && S.d.ai.split, name = ((want && want.file) || (sp && sp.model) || "the model").replace(/\.gguf$/i, "");
+    const sp = splitState(), name = ((want && want.file) || (sp && sp.model) || "the model").replace(/\.gguf$/i, "");
     const initialModel = sp && sp.model, queuedUntil = Date.now() + 25 * 60 * 1000;
     const loading = A.loadingModel = { chat: c.id, file: (want && want.file) || (sp && sp.model) || "", name, t0: Date.now(), cancelled: false, line: "", waitingFor: "", answering: false };
     paintSend(); refreshChat();
     try {
       const startLoad = () => {
-        const current = S.d.ai && S.d.ai.split;
+        const current = splitState();
         const sameNow = !want || (current && current.model === want.file) || (want.same && current && current.model === initialModel);
         if (sameNow) return postJSON("/api/run", { action: "split-load" });
         return postJSON("/api/run", { action: current ? "switch" : "deploy", local: true, file: want.file, ctx: defaultCtx(), alias: aliasFor(want.file), nodes: [], keep_old: true });
@@ -643,7 +644,7 @@
       let r, alreadyLoading = false;
       for (;;) {
         if (loading.cancelled) return false;
-        const current = S.d.ai && S.d.ai.split;
+        const current = splitState();
         if (current && current.model === loading.file && (current.ready || current.loaded === true)) { alreadyLoading = true; break; }
         r = await startLoad();
         if (loading.cancelled) return false;
@@ -738,7 +739,7 @@
     const url = part.type === "image_url" && part.image_url && part.image_url.url;
     return n + (typeof url === "string" ? Math.floor((url.length - url.indexOf(",") - 1) * 3 / 4) : 0);
   }, 0) : 0), 0);
-  const chatCtx = (t) => (t && t.id === "split" ? +((S.d.ai && S.d.ai.split && S.d.ai.split.ctx) || chatDefaults().context_length) : 0);
+  const chatCtx = (t) => (t && t.id === "split" ? +((splitState() && splitState().ctx) || chatDefaults().context_length) : 0);
   const SUMMARY_PROMPT = "Summarize the conversation so far so it can continue without the original messages. Use these sections and leave out empty ones: ## Request (what the user wants and any preferences), ## Done so far, ## Files and facts (exact names, numbers, errors), ## Decisions, ## Open questions and next steps. Be concise (under 350 words) but keep every detail needed to carry on. Never invent anything.";
   const WEB_PROMPT = "Some user messages include <web_results>: search results and page excerpts fetched from the internet for that question. Use them for current facts, quote carefully, and mention the source addresses you relied on. If they don't answer the question, say so.";
   // the messages the model gets: system prompt, a summary of what was compressed away, then the rest
@@ -1106,7 +1107,7 @@
     const t = c && findTarget(c.target);
     paintSend();
     const cx = c && t ? chatCtx(t) : 0, used = c && t && cx ? estTokens(chatMessages(c, null)) : 0;
-    const ld = A.loadingModel && c && A.loadingModel.chat === c.id ? A.loadingModel : null, split = S.d && S.d.ai && S.d.ai.split, sl = split && split.load;
+    const ld = A.loadingModel && c && A.loadingModel.chat === c.id ? A.loadingModel : null, split = splitState(), sl = split && split.load;
     const pct = sl && sl.pct != null && Number.isFinite(+sl.pct) && ["loading", "warming up"].includes(sl.phase) &&
       (!ld || !ld.waitingFor) && (!ld || !ld.file || !split.model || split.model === ld.file) ? Math.max(0, Math.min(100, +sl.pct)) : null;
     const eta = pct == null ? (ld ? loadEta(null) : null) : loadEta(sl, split.model);
@@ -1119,7 +1120,7 @@
         <div class="bar mt" role="progressbar" aria-label="${"Loading " + ld.name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}" aria-valuetext="${Math.round(pct)} percent"><i style="width:${pct.toFixed(1)}%"></i></div>
         <div class="row wrap muted small" style="gap:4px 12px;margin-top:6px"><span>Your message goes out when it is ready.</span>${cancelLoad}</div>` :
       html`Loading <b>${ld.name}</b>… ${ld.line ? "(" + ld.line.slice(0, 70) + ")" : "Waiting for model progress…"} · elapsed ${elapsed}. Your message goes out when it is ready. ${cancelLoad}` :
-      A.wanted && (!findTarget("split") || findTarget("split").ready === false || (S.d.ai.split && S.d.ai.split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
+      A.wanted && (!findTarget("split") || findTarget("split").ready === false || (split && split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
     setHTML($("#chat-note"), loadNote ? loadNote : queuedAt ? html`The model is answering another chat — yours is next. Waiting ${Math.floor((Date.now() - queuedAt) / 1000)} s` : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
       A.compressing && c && A.compressing === c.id ? html`Compressing the earlier messages… <button class="btn small" type="button" data-ai="stop-compress">Stop</button>` : A.searching && c && A.searching === c.id ? html`Searching the web…` :
       cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}<span data-live-tps>${liveTpsText(c)}</span>` : "");
@@ -1621,7 +1622,7 @@
   async function send(text, regen) {
     const c = curChat(); if (!c || A.stream) return;
     let t = findTarget(c.target);
-    const sp = S.d && S.d.ai && S.d.ai.split;
+    const sp = splitState();
     if (A.wanted && sp && sp.model === A.wanted.file && sp.loaded !== false) {
       A.wanted = null; store.set("ai.wanted", "");
       c.target = "split"; saveChats(); t = findTarget("split");
@@ -1752,10 +1753,11 @@
     return eta;
   }
   function loadBlock(ld) {
-    const sp = S.d.ai && S.d.ai.split, eta = loadEta(ld, sp && sp.model);
+    const sp = splitState(), eta = loadEta(ld, sp && sp.model);
     if (!ld || ld.phase === "ready") return "";
+    const pct = ld.pct != null && Number.isFinite(+ld.pct) ? Math.max(0, Math.min(100, +ld.pct)) : null;
     if (ld.phase === "waiting") {
-      const dl = A.disk && (A.disk.downloads || []).find((d) => d.file === sp.model && d.state !== "done");
+      const dl = A.disk && (A.disk.downloads || []).find((d) => sp && d.file === sp.model && d.state !== "done");
       if (ld.why === "downloading" && dl) return html`<div class="mt"><div class="row"><b>Downloading</b><span class="grow"></span>
         <span class="muted small">${dl.size ? Math.min(100, (100 * dl.got) / dl.size).toFixed(0) + "%" : ""}${dl.rate ? " · " + fmt.rate(dl.rate) : ""}${dl.eta != null ? " · about " + etaText(dl.eta) + " left" : ""}</span></div>
         <div class="bar"><i style="width:${dl.size ? Math.min(100, (100 * dl.got) / dl.size).toFixed(1) : 0}%"></i></div><div class="muted small" style="margin-top:6px">Then it loads into memory on each machine.</div></div>`;
@@ -1763,16 +1765,16 @@
     }
     if (ld.phase === "starting") return html`<div class="mt muted small">Starting the model server (${ld.why})…</div>`;
     return html`<div class="mt"><div class="row"><b>${ld.phase === "warming up" ? "Almost ready: warming up" : "Loading into memory"}</b><span class="grow"></span>
-        <span class="muted small">${ld.pct.toFixed(0)}%${eta != null && ld.phase === "loading" ? " · about " + etaText(eta) + " left" : ""}</span></div>
-      <div class="bar"><i style="width:${ld.pct}%"></i></div>
+        <span class="muted small">${pct == null ? "" : pct.toFixed(0) + "%"}${eta != null && ld.phase === "loading" ? " · about " + etaText(eta) + " left" : ""}</span></div>
+      <div class="bar"><i style="width:${pct == null ? 0 : pct}%"></i></div>
       <div class="row wrap muted small" style="gap:4px 16px;margin-top:6px">${(ld.nodes || []).map((n) => html`<span>${n.node}: ${fmt.bytes(n.got_mib * 1048576, 1)} of ${fmt.bytes(n.share_mib * 1048576, 1)}</span>`)}
         ${ld.file_pct != null ? html`<span>model file read: ${Math.min(100, ld.file_pct).toFixed(0)}%</span>` : ""}</div></div>`;
   }
   function splitCard() {
-    const sp = S.d.ai && S.d.ai.split;
+    const sp = splitState();
     if (!sp) return card("Split model", empty("No model is running across your machines", html`Pick one under <a href="#" data-ai-tab-link="search">Find models</a>; nodeyard downloads it and shares it out over your nodes.`));
     const ld = sp.load;
-    const state = sp.loaded === false ? ["Unloaded", "warn"] : sp.ready ? ["Serving", "good"] : sp.download === "running" ? ["Downloading", "warn"] : ["Loading" + (ld && ld.phase === "loading" ? " " + ld.pct.toFixed(0) + "%" : ""), "warn"];
+    const state = sp.loaded === false ? ["Unloaded", "warn"] : sp.ready ? ["Serving", "good"] : sp.download === "running" ? ["Downloading", "warn"] : ["Loading" + (ld && ld.phase === "loading" && ld.pct != null && Number.isFinite(+ld.pct) ? " " + (+ld.pct).toFixed(0) + "%" : ""), "warn"];
     const busy = A.targets && A.targets.busy;
     return card("Split model", html`${U.aiSummary(sp)}${loadBlock(ld)}
       <div class="row wrap" style="margin-top:16px;gap:8px">
@@ -1784,7 +1786,7 @@
       <p class="muted small" style="margin:12px 0 0">${sp.loaded === false ? "The files are still on disk, so loading again takes a minute or two." : "Unloading frees the memory on every machine but keeps the downloaded file."}${sp.download === "running" ? " Force stop also cancels pending downloads." : ""}</p>`, chip(state[0], state[1]));
   }
   function ollamaCard() {
-    const has = S.d.pods.some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"));
+    const has = ((S.d && S.d.pods) || []).some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"));
     if (!has) return card("Ollama (one model per machine)", empty("Ollama isn't set up on the cluster", html`<button class="btn primary" data-ai="ollama-deploy" style="margin-top:12px">Set up Ollama on every node</button>`));
     const pods = A.ollama || [];
     const rows = [];
@@ -1815,7 +1817,8 @@
     const kindName = { model: "Model file", partial: "Unfinished download", cache: "Weight cache" };
     const rows = [], byModel = {};
     let reclaim = 0;
-    D.nodes.forEach((n) => n.items.forEach((it) => {
+    const nodes = Array.isArray(D.nodes) ? D.nodes : [];
+    nodes.forEach((n) => (n.items || []).forEach((it) => {
       if (it.kind === "disk") return;
       if (it.kind === "model") {
         const m = byModel[it.name] || (byModel[it.name] = { file: it.name, size: 0, nodes: [], unverified: [] });
@@ -1831,9 +1834,9 @@
       rows.push({ node: n.node, it, base, inUse, busy });
     }));
     const models = Object.values(byModel).sort((a, b) => a.file.localeCompare(b.file));
-    const split = S.d.ai && S.d.ai.split;
+    const split = splitState();
     const aiBusy = A.targets && A.targets.busy;
-    const disks = D.nodes.map((n) => { const d = n.items.find((x) => x.kind === "disk"); return d ? { node: n.node, free: d.free, cap: d.capacity } : null; }).filter(Boolean);
+    const disks = nodes.map((n) => { const d = (n.items || []).find((x) => x.kind === "disk"); return d ? { node: n.node, free: d.free, cap: d.capacity } : null; }).filter(Boolean);
     const cols = [
       { k: "name", t: "File", cls: "wrap mono", v: (r) => r.it.name, r: (r) => html`${r.it.name}<div class="sub">${kindName[r.it.kind]}</div>` },
       { k: "node", t: "On", v: (r) => r.node, r: (r) => r.node },
@@ -1863,7 +1866,7 @@
         <button class="btn" data-ai="clean-models">…including unused models</button>
         <button class="btn" data-ai-tab-link="search">Download another</button>
         <button class="btn" data-ai="disk-refresh" ${D.scanning ? raw("disabled") : ""}>${D.scanning ? "Refreshing…" : "Refresh"}</button></div>
-      <p class="muted small" style="margin:10px 0 0">Every machine keeps a weight cache (its share of a model) so loading is quick. “Free up space” deletes caches of models that aren't running and unfinished downloads nothing is working on. The running model is never touched.</p>`, html`${plural(D.nodes.length, "machine")}`);
+      <p class="muted small" style="margin:10px 0 0">Every machine keeps a weight cache (its share of a model) so loading is quick. “Free up space” deletes caches of models that aren't running and unfinished downloads nothing is working on. The running model is never touched.</p>`, html`${plural(nodes.length, "machine")}`);
   }
   function renderModels() {
     if (!$("#ai-pane")) return;
@@ -1875,21 +1878,25 @@
 
   // ------------------------------------------------------------------ search
   const fitFor = (size) => {
-    const d = S.d, splitPods = d.pods.filter((p) => p.namespace === "ai-split");
-    let free = 0, big = 0;
-    d.nodes.forEach((n) => {
+    const d = S.d || {}, splitPods = (d.pods || []).filter((p) => p.namespace === "ai-split");
+    // RAM free on every machine, plus the video memory of the GPU machine the model's main server runs on
+    // (the planner puts layers on a card set up for it first: its whole size less 1 GiB kept for buffers, as ai_split.sh).
+    let free = 0, big = 0, gpuBest = 0;
+    (d.nodes || []).forEach((n) => {
       if (!n.ready) return;
       const avail = n.hw && n.hw.mem_available != null ? n.hw.mem_available : Math.max(0, (n.mem_total || 0) - (n.mem_used || 0));
       const mine = splitPods.filter((p) => p.node === n.name).reduce((s, p) => s + (p.mem || 0), 0);
       const f = Math.max(0, avail + mine - GiB);
-      free += f; big = Math.max(big, f);
+      const vram = +((n.labels || {})["nodeyard.io/gpu-vram-mib"] || 0) * 1048576, g = vram > 1.5 * GiB ? vram - GiB : 0; // set by `ai gpu enable`
+      free += f; big = Math.max(big, f + g); gpuBest = Math.max(gpuBest, g);
     });
+    free += gpuBest;
     const need = size * 1.07 + GiB;
     return { free, big, need, split: free >= need * 1.05 ? "fits" : free >= need ? "tight" : "no", single: big >= size * 1.1 + 0.5 * GiB ? "fits" : "no" };
   };
   const verdict = (v) => (v === "fits" ? chip("fits", "good") : v === "tight" ? chip("tight", "warn") : chip("too big", "bad"));
   function downloadedSearchCard() {
-    const D = A.disk, models = installed(), split = S.d.ai && S.d.ai.split, busy = A.targets && A.targets.busy;
+    const D = A.disk, models = installed(), split = splitState(), busy = A.targets && A.targets.busy;
     const ollama = {}, ollamaPods = A.ollama || [];
     ollamaPods.forEach((p) => (p.models || []).forEach((m) => {
       const saved = ollama[m.name] || (ollama[m.name] = { name: m.name, size: 0, nodes: [], pods: [] });
@@ -1975,14 +1982,15 @@
     }
   }
   // the old model's file size on disk (what deleting it frees, caches not counted)
-  const fileBytes = (file) => { let b = 0; ((A.disk && A.disk.nodes) || []).forEach((n) => n.items.forEach((it) => { if (it.kind === "model" && it.name === file) b += it.bytes; })); return b; };
+  const fileBytes = (file) => { let b = 0; ((A.disk && A.disk.nodes) || []).forEach((n) => (n.items || []).forEach((it) => { if (it.kind === "model" && it.name === file) b += it.bytes; })); return b; };
   const ctxmaxCache = new Map();
   async function runModel(repo, file, size, localNode, localFile) {
-    const d = S.d, sp = d.ai && d.ai.split, nodes = d.nodes.filter((n) => n.ready && n.mem_total >= 1.5 * GiB);
+    const d = S.d || {}, sp = splitState(), nodes = (d.nodes || []).filter((n) => n.ready && n.mem_total >= 1.5 * GiB);
     const fit = size ? fitFor(size) : null, old = sp && sp.model && sp.model !== file ? sp.model : "", oldBytes = old ? fileBytes(old) : 0, have = !!localNode || !!localFile || installed().some((m) => m.file === file);
+    const holders = localNode || localFile ? ((installed().find((m) => m.file === file) || {}).nodes || (localNode ? [localNode] : [])) : [];
     const alias = file.replace(/\.gguf$/i, "").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 40);
     const pending = dialog(old ? "Switch the AI model" : "Run this model across your machines", html`<p style="margin-top:0">${repo ? html`<b>${repo}</b><br>` : ""}<span class="mono small">${file}</span>${size ? " · " + fmt.bytes(size) : ""}${localNode ? " · on " + localNode : ""}</p>
-      ${fit ? html`<p>${verdict(fit.split)} It needs about ${fmt.bytes(fit.need)} of your ${fmt.bytes(fit.free)} of free memory${old ? " (counting what the old model frees)" : ""}.</p>` : ""}
+      ${fit ? html`<p>${verdict(fit.split)} It needs about ${fmt.bytes(fit.need)} of your ${fmt.bytes(fit.free)} of free memory (RAM + video memory)${old ? " (counting what the old model frees)" : ""}.</p>` : ""}
       <p class="muted small">${localNode ? "It's already downloaded on " + localNode + ", so by default it runs from there (" + localNode + " coordinates) and starts in a few minutes. Untick " + localNode + " below and it's copied to a machine you picked first." : have ? "It's already downloaded, so it starts in a few minutes." : "It downloads first" + (size ? " (" + fmt.bytes(size, 1) + ")" : "") + ", then loads."}</p>
       ${old ? html`<div class="note"><b>First, ${sp.alias || old} is unloaded:</b> its servers stop and every machine gets its memory back. Its file stays on disk, so switching back is quick.
         <label class="check" style="margin-top:8px"><input type="checkbox" data-v="purge"> <span>Also delete its file and weight caches from every machine${oldBytes ? html` (frees ${fmt.bytes(oldBytes, 1)} and more)` : ""}</span></label></div>` : ""}
@@ -1997,7 +2005,7 @@
         <span class="faint small" style="display:block;margin-top:4px">What the model remembers of the conversation takes about 1.5 GB at 16k tokens for a 30B model. A smaller one lets a model fit that otherwise wouldn't.</span></label>
       <div class="field-l">Machines to use
         <label class="check" style="margin-top:8px"><input type="checkbox" data-v="auto" checked> <span><b>Pick the fastest machines automatically</b> (fewer, faster machines usually win: every extra one adds a network hop per word)</span></label>
-        <div class="checklist">${nodes.map((n) => html`<label class="check"><input type="checkbox" data-v="n-${n.name}" checked> <span>${n.name}</span> <span class="faint small">${fmt.bytes(n.mem_total, 0)}</span></label>`)}</div>
+        <div class="checklist">${nodes.map((n) => html`<label class="check"><input type="checkbox" data-v="n-${n.name}" checked> <span>${n.name}</span> <span class="faint small">${fmt.bytes(n.mem_total, 0)}</span>${holders.includes(n.name) ? html` ${chip("has the file", "good")}` : ""}</label>`)}</div>
         <div class="faint small" style="margin-top:6px">The ticks only count when automatic is off.</div></div>
       <p class="muted small">${localNode || localFile ? "The saved model file is reused: no download. If none of the machines you tick has it, it's copied over your network to one of them first (that takes a while for a big file). You can close the progress window and watch on the Models tab." : "The file (" + fmt.bytes(size, 1) + ") goes to the machine with the most free disk, then each machine loads its share. Use “Check speed” in the file list to see the plan and its estimated speed first. You can close the progress window and watch on the Models tab."}</p>`,
     old ? "Switch" : "Run it");
@@ -2305,7 +2313,7 @@
 
   // ------------------------------------------------------------------ API examples
   function renderApi() {
-    const d = S.d, sp = d.ai && d.ai.split, host = location.hostname, port = sp && (sp.node_port || (sp.gate && sp.gate.port));
+    const d = S.d || {}, sp = splitState(), host = location.hostname, port = sp && (sp.node_port || (sp.gate && sp.gate.port));
     const controlBase = location.origin + "/api/v1";
     const ollamaTarget = targetList().find((t) => t.kind === "ollama" && t.ready);
     const ollamaModel = ollamaTarget ? ollamaTarget.id : "ollama:ollama-0:MODEL_NAME";
@@ -2313,7 +2321,7 @@
     const model = sp ? (sp.alias || "model") : (ollamaTarget ? ollamaModel : "your-model");
     const key = A.key || "YOUR_API_KEY", keyless = !!(sp && sp.gate) && !A.useKey;
     const hdr = (pad) => (keyless ? "" : pad + "-H 'Authorization: Bearer " + key + "' \\\n");
-    const ips = d.nodes.map((n) => n.internal_ip);
+    const ips = (d.nodes || []).map((n) => n.internal_ip);
     const k2 = keyless ? "not-needed" : key;
     const ex = {
       curl: `curl ${base}/chat/completions \\\n  -H 'Content-Type: application/json' \\\n${hdr("  ")}  -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`,
@@ -2326,12 +2334,12 @@
       hermes: `# ~/.hermes/config.yaml  (Hermes Desktop)\nmodel:\n  provider: nodeyard\n  api_mode: chat_completions\n  base_url: ${controlBase}\n  key_env: HERMES_NODEYARD_API_KEY\n  default: ${model}\n\nproviders:\n  nodeyard:\n    name: nodeyard ai\n    base_url: ${controlBase}\n    key_env: HERMES_NODEYARD_API_KEY\n    discover_models: true\n    model: ${model}`,
     };
     const block = (title, text) => html`<div class="mt"><div class="muted small" style="margin-bottom:6px;font-weight:600">${title}</div><div class="cmd">${text}<button class="btn small" data-copy="${text}"><svg class="icon" style="width:14px;height:14px"><use href="#i-copy"/></svg>Copy</button></div></div>`;
-    const oll = d.pods.some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"));
+    const oll = (d.pods || []).some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"));
     setHTML($("#ai-pane"), html`<div class="grid g-2">
       ${card("Connect to the split model", sp ? html`<div class="kvl"><span class="muted">Base URL</span><span class="chip btnlike" data-copy="${base}"><span class="mono">${base}</span></span></div>
         <div class="kvl"><span class="muted">Model name</span><span class="chip btnlike" data-copy="${model}"><span class="mono">${model}</span></span></div>
         <div class="kvl"><span class="muted">API key</span><span>${sp.gate ? chip("not needed on your network", "good") : ""}${sp.auth ? (A.key ? html` <span class="chip btnlike" data-copy="${A.key}"><span class="mono">${A.key}</span></span>` : html` <button class="btn small" data-ai="reveal-key">Reveal the key</button>`) : (sp.gate ? "" : chip("none needed", "warn"))}</span></div>
-        ${sp.gate ? html`<p class="muted small" style="margin:10px 0 0"><b>No key is needed from</b> ${sp.gate.trusted.map((n) => html`<span class="mono">${n}</span> `)}(your machines, LAN and Tailscale). <b>From anywhere else</b>, such as a router port-forward from the internet, send the key.</p>
+        ${sp.gate ? html`<p class="muted small" style="margin:10px 0 0"><b>No key is needed from</b> ${(Array.isArray(sp.gate.trusted) ? sp.gate.trusted : []).map((n) => html`<span class="mono">${n}</span> `)}(your machines, LAN and Tailscale). <b>From anywhere else</b>, such as a router port-forward from the internet, send the key.</p>
           <label class="check" style="margin-top:10px"><input type="checkbox" data-ai="use-key" ${A.useKey ? raw("checked") : ""}> Show the examples for access from outside (with the key)</label>` : ""}
         <p class="muted small" style="margin:12px 0 0">The server API key is <b>not</b> the dashboard password. It lives on the server in <span class="mono">/etc/nodeyard/secrets/ai-split-api-key</span>. It works on any machine address: ${ips.slice(0, 5).map((ip) => html`<span class="mono copy" data-copy="http://${ip}:${port || 31435}/v1">${ip}</span> `)}</p>` : empty("No split model is running", "Run one from the Models or Find models tabs to get its API address."))}
       ${sp ? card("Connect Hermes Desktop", html`<p class="muted small" style="margin-top:0">Use these models in <b>Hermes Desktop</b> (or any OpenAI app). It discovers every model on the cluster by name.</p>
@@ -2447,7 +2455,7 @@
     else if (a === "split-status") startAIJob(el, "status");
     else if (a === "split-test") startAIJob(el, "test");
     else if (a === "split-remove") {
-      const sp = S.d.ai && S.d.ai.split, file = sp && sp.model, bytes = file ? fileBytes(file) : 0;
+      const sp = splitState(), file = sp && sp.model, bytes = file ? fileBytes(file) : 0;
       const v = await dialog("Remove the split model?", html`<p style="margin-top:0">It is <b>unloaded first</b> (its servers stop and every machine gets its memory back), then removed.</p>
         ${file ? html`<label class="check"><input type="checkbox" data-v="files"> <span>Also delete its downloaded file and weight caches from every machine${bytes ? " (frees " + fmt.bytes(bytes, 1) + " and more)" : ""}. Otherwise they stay, so running it again is quick.</span></label>` : ""}`, "Remove it", { danger: true });
       if (v) startAIJob(el, "undeploy", {}, (j) => { loadTargets(true); if (v.files && file && j.status === "ok") startJob("split-rm", { file }, (removed) => { if (removed.status === "ok") forgetSavedModel(file); loadDisk(true, true); }); else loadDisk(true, true); });
@@ -2491,7 +2499,7 @@
     else if (a === "s-chip") { A.search.q = el.dataset.q; const i = $("#s-q"); if (i) i.value = A.search.q; A.search.results = null; runSearch(); }
     else if (a === "s-files") showFiles(el.dataset.repo);
     else if (a === "s-run") runModel(el.dataset.repo, el.dataset.file, +el.dataset.size);
-    else if (a === "s-ollama") { if (!S.d.pods.some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"))) { toast("Set up Ollama first (Models tab)."); selectTab("models"); return; } const v = await dialog("Download into Ollama?", html`<span class="mono">${el.dataset.name}</span> is downloaded onto every machine that runs Ollama. Large models can take a while.`, "Download"); if (v) startAIJob(el, "pull", { name: el.dataset.name }, () => loadOllama(true)); }
+    else if (a === "s-ollama") { if (!((S.d && S.d.pods) || []).some((p) => p.namespace === "ai-inference" && p.name.startsWith("ollama"))) { toast("Set up Ollama first (Models tab)."); selectTab("models"); return; } const v = await dialog("Download into Ollama?", html`<span class="mono">${el.dataset.name}</span> is downloaded onto every machine that runs Ollama. Large models can take a while.`, "Download"); if (v) startAIJob(el, "pull", { name: el.dataset.name }, () => loadOllama(true)); }
     else if (a === "s-copy") copyText("sudo nodeyard ai split deploy --model " + el.dataset.repo + ":" + el.dataset.file);
     else if (a === "rec-refresh") loadRecommended(true);
     else if (a === "perm-set") setPerm(el.dataset.mode);

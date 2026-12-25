@@ -370,7 +370,7 @@
     const ns = S.d.nodes, sum = (k) => ns.reduce((a, n) => a + (+n[k] || 0), 0);
     const pct = (used, total) => (total ? Math.round((100 * used) / total) : null);
     const temps = ns.map((n) => (n.hw || {}).temp_c).filter((x) => x != null);
-    const rows = [["CPU", pct(sum("cpu_used"), sum("cpu_cores"))], ["Memory", pct(sum("mem_used"), sum("mem_total"))], ["Disk", pct(sum("disk_used"), sum("disk_total"))]];
+    const rows = [["CPU", pct(sum("cpu_used"), sum("cpu_cores"))], ["Memory", pct(sum("mem_used") + ns.reduce((a, n) => a + ((NY.gpuMem(n) || {}).used || 0), 0), sum("mem_total") + ns.reduce((a, n) => { const g = NY.gpuMem(n); return a + (g && g.used != null ? g.total : 0); }, 0))], ["Disk", pct(sum("disk_used"), sum("disk_total"))]];
     el.innerHTML = rows.map(([name, v]) => '<div class="desk-sys-row"><span>' + name + '</span><div class="desk-sys-bar"><i class="' + (v >= 90 ? "bad" : v >= 75 ? "warn" : "") + '" style="width:' + (v == null ? 0 : Math.min(100, v)) + '%"></i></div><b>' + (v == null ? "–" : v + "%") + "</b></div>").join("") +
       '<p class="desk-muted">' + ns.filter((n) => n.ready).length + "/" + ns.length + " nodes ready" + (temps.length ? " · hottest " + Math.round(Math.max(...temps)) + " °C" : "") + "</p>";
   }

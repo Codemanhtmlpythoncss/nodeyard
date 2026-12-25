@@ -184,6 +184,7 @@ svg { display: block; }
 .input { cursor: text; min-width: 0; }
 .input::placeholder { color: var(--faint); }
 .select { padding-right: 6px; }
+.modal-body .select { max-width: 100%; text-overflow: ellipsis; }
 .search { display: flex; align-items: center; gap: 8px; min-width: 280px; padding: 7px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; color: var(--muted); cursor: pointer; }
 .search:hover { border-color: var(--line2); }
 .kbd { font: 11px var(--mono); border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 6px; padding: 0 5px; color: var(--muted); }
