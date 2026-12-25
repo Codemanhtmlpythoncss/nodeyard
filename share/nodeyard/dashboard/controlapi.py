@@ -33,6 +33,7 @@ import time
 
 import aiapi
 import agentprompt
+import apikeys
 import aisearch
 import ctxfit
 import turns
@@ -64,13 +65,10 @@ class KeyGate:
                 h._json({"ok": False, "error": "This dashboard only answers on localhost."}, 403)
                 return False
             return True
+        h.v1_key = None          # None = the shared key or a signed-in session: everything is allowed
         auth = h.headers.get("Authorization", "")
         if auth.lower().startswith("bearer "):
             supplied = auth[7:].strip()
-            key = self.backend.api_key() if hasattr(self.backend, "api_key") else self.backend.reveal_key()
-            if not key:
-                h._json({"ok": False, "error": "This server has no API key yet, so the control API is off. Make one in the dashboard (Settings > Server API key) or run: sudo nodeyard ai key --rotate"}, 403)
-                return False
             ip = self._ip(h)
             now = time.time()
             with self.lock:
@@ -79,7 +77,15 @@ class KeyGate:
             if locked:
                 h._json({"ok": False, "error": "Too many wrong keys. Try again in a few minutes."}, 429, {"Retry-After": "300"})
                 return False
-            if hmac.compare_digest(supplied.encode(), key.encode()):
+            store = getattr(ctx, "apikeys", None)
+            entry = store.match(supplied) if store is not None else None
+            if entry is not None:
+                return self._named(h, store, entry)
+            key = self.backend.api_key() if hasattr(self.backend, "api_key") else self.backend.reveal_key()
+            if not key and not (store is not None and store.keys):
+                h._json({"ok": False, "error": "This server has no API key yet, so the control API is off. Make one in the dashboard (Settings > Server API key) or run: sudo nodeyard ai key --rotate"}, 403)
+                return False
+            if key and hmac.compare_digest(supplied.encode(), key.encode()):
                 h.v1_bearer = True
                 return True
             with self.lock:
@@ -91,6 +97,32 @@ class KeyGate:
             return True   # month (matches the normal gate, so /api/v1/* doesn't 401 after the session expires)
         h._json({"ok": False, "error": "Send the server's API key: Authorization: Bearer KEY (see Settings > Server API key)."}, 401, {"WWW-Authenticate": "Bearer"})
         return False
+
+    @staticmethod
+    def _named(h, store, entry):
+        """A named key (Settings > API keys): only the calls and models it was given, within its limits."""
+        perm = apikeys.route_perm(h.command, h.path)
+        if entry.get("disabled"):
+            h._json({"ok": False, "error": "This API key is turned off. Turn it on again in the dashboard (Settings > API keys)."}, 403)
+            return False
+        if perm is None:
+            h._json({"ok": False, "error": "API keys made under Settings > API keys can't use %s. Use the shared server key for it." % h.path.split("?", 1)[0]}, 403)
+            return False
+        if not store.may(entry, perm):
+            label = {p[0]: p[1] for p in apikeys.PERMS}[perm]
+            h._json({"ok": False, "error": "This API key isn't allowed to %s. Give it the \"%s\" permission in Settings > API keys." % (
+                {"chat": "chat", "list": "see the models", "load": "load or unload models", "download": "download models"}[perm], label)}, 403)
+            return False
+        if perm == "chat":
+            why = store.admit(entry)
+            if why:
+                h._json({"error": {"message": why, "type": "rate_limit", "code": "rate_limit_exceeded"}, "ok": False}, 429, {"Retry-After": "60"})
+                return False
+        else:
+            store.touch(entry)
+        h.v1_bearer = True
+        h.v1_key = entry
+        return True
 
 
 def split_state(backend):
@@ -144,6 +176,33 @@ def _split_base_name(file):
     """A split model's real, selectable name: its file name without the .gguf suffix."""
     base = os.path.basename(str(file or ""))
     return base[:-5] if base.endswith(".gguf") else base
+
+
+def key_model_names(backend, target):
+    """Every name a named key's model list may give a chat target by (see apikeys.model_names)."""
+    names = apikeys.model_names(target)
+    files = []
+    if target == "split":
+        sp = split_state(backend) or {}
+        files.append(sp.get("model") or "")
+        if sp.get("alias"):
+            names.add(str(sp["alias"]))
+    elif str(target).startswith("split:"):
+        files.append(str(target)[len("split:"):])
+    for f in files:
+        if f:
+            names.update({f, os.path.basename(f), _split_base_name(f)})
+    names.discard("")
+    return names
+
+
+def key_may_use(h, backend, target):
+    """True when the request's named key (if any) may use this model; otherwise the answer has been sent."""
+    entry = getattr(h, "v1_key", None)
+    if entry is None or apikeys.Store.allows_model(entry, key_model_names(backend, target)):
+        return True
+    openai_error(h, "This API key isn't allowed to use that model. Allow it in Settings > API keys, or pick one from /api/v1/models.", 403, "model_not_allowed")
+    return False
 
 
 def model_display_id(internal_id, kind, name, model_file):
@@ -685,6 +744,10 @@ def watch_ollama_load(backend, target, turn, stop, clock=time.monotonic):
         stop.wait(min(3, max(0.1, next_update - now)))
 
 
+def gate_store(h):
+    return h.ctx.apikeys
+
+
 def register(ctx, args):
     backend = getattr(ctx, "ai", None)
     if backend is None:
@@ -778,6 +841,11 @@ def register(ctx, args):
             openai_models.append(entry)
         # Keep Nodeyard's inventory fields for existing clients while also satisfying
         # OpenAI-compatible clients (including Hermes) that read /models -> data[].
+        entry = getattr(h, "v1_key", None)
+        if entry is not None and entry.get("models"):
+            allowed = set(entry["models"])
+            openai_models = [m for m in openai_models if m["id"] in allowed or allowed & key_model_names(backend, m["nodeyard"]["target"])]
+            rows = [r for r in rows if allowed & ({r.get("id"), r.get("name"), r.get("file"), _split_base_name(r.get("file"))} | key_model_names(backend, r.get("id") or ""))]
         h._json({"ok": True, "models": rows, "downloads": downloads,
                  "object": "list", "data": openai_models})
 
@@ -799,6 +867,8 @@ def register(ctx, args):
         try:
             rows, _ = describe(backend)
             row = find(rows, body.get("model"))
+            if not key_may_use(h, backend, row.get("id") or ""):
+                return
             if row["kind"] == "ollama":
                 node = str(body.get("node") or "")
                 if node and node not in row["pods"]:
@@ -820,9 +890,17 @@ def register(ctx, args):
     def unload(h, body):
         try:
             wanted = body.get("model")
+            if getattr(h, "v1_key", None) is not None and not wanted:
+                wanted = "split"     # a named key says which model; bare unload means the split model
+            if wanted == "split":
+                if not key_may_use(h, backend, "split"):
+                    return
+                wanted = ""
             if wanted:
                 rows, _ = describe(backend)
                 row = find(rows, wanted)
+                if not key_may_use(h, backend, row.get("id") or ""):
+                    return
                 if row["kind"] == "ollama":
                     for node in row["loaded_on"] or []:
                         backend.ollama_load(row["pods"][node], row["name"], False)
@@ -873,6 +951,9 @@ def register(ctx, args):
         messages = body.get("messages")
         if not target:
             return openai_error(h, "Choose a model from /api/v1/models.", 400)
+        if not key_may_use(h, backend, target):
+            return
+        key_entry = getattr(h, "v1_key", None)
         if not isinstance(messages, list) or not 1 <= len(messages) <= 4000:
             return openai_error(h, "Send between 1 and 4000 messages.", 400)
         messages = ctxfit.strip_loading([m for m in messages if isinstance(m, dict)] or messages)
@@ -1049,7 +1130,27 @@ def register(ctx, args):
             payload["return_progress"] = True   # llama.cpp's prompt-reading progress (raw for a client that asked; else a line)
         # OpenAI Chat Completions defaults to JSON unless the caller explicitly requests streaming.
         if not streaming:
-            return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
+            if key_entry is None:
+                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
+            sent = {}
+            real_json = h._json
+
+            def counting_json(obj, code=200, extra=None):
+                sent["obj"] = obj
+                return real_json(obj, code, extra)
+            h._json = counting_json
+            try:
+                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
+            finally:
+                del h._json
+                done = sent.get("obj")
+                if isinstance(done, dict) and done.get("choices"):
+                    u = done.get("usage") or {}
+                    p_tok = u.get("prompt_tokens") or apikeys.estimate_tokens(payload.get("messages"))
+                    c_tok = u.get("completion_tokens")
+                    if c_tok is None:
+                        c_tok = apikeys.estimate_tokens([c.get("message") for c in done["choices"] if isinstance(c, dict)])
+                    gate_store(h).record(key_entry, requested_model, p_tok, c_tok)
         # Headers and a keep-alive go out at once, and then every 15 s while the model reads the prompt: the Mac app
         # gives up after 30 s without a byte, and a big prompt takes longer than that before the first word. The
         # model's own failures arrive as an error event in the stream. These clients don't resume, so when one goes
@@ -1096,7 +1197,15 @@ def register(ctx, args):
         except OSError:
             box["gone"] = True
             return
-        if turn.follow(h, 0) == "gone":
+        try:
+            gone = turn.follow(h, 0) == "gone"
+        finally:
+            if key_entry is not None:
+                p_tok, c_tok, reported = apikeys.stream_usage(list(turn.frames))
+                if not reported:
+                    p_tok = apikeys.estimate_tokens(payload.get("messages"))
+                gate_store(h).record(key_entry, requested_model, p_tok, c_tok)
+        if gone:
             box["gone"] = True
             conn = box.get("conn")
             if conn is not None:
@@ -1105,6 +1214,19 @@ def register(ctx, args):
                 except (OSError, AttributeError):
                     pass
 
+    def model_ids():
+        """The ids /api/v1/models shows, for the dashboard's key editor."""
+        class Capture:
+            v1_key = None
+            out = {}
+
+            def _json(self, obj, code=200, extra=None):
+                self.out = obj
+        cap = Capture()
+        models(cap, {})
+        return [m["id"] for m in cap.out.get("data", []) if isinstance(m, dict) and m.get("id")]
+
+    apikeys.register(ctx, args, model_ids)
     import webtools
     webtools.register(ctx, args)
     ctx.get_routes.update({PREFIX + "status": status, PREFIX + "targets": targets, PREFIX + "models": models, PREFIX + "search": search, PREFIX + "files": files, PREFIX + "jobs": job})
