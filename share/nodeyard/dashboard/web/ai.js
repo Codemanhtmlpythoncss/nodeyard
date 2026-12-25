@@ -2494,7 +2494,18 @@
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) { toast("Enter a whole number of minutes between 1 and 10080 (7 days)."); return; }
       saveLifecycle({ idle_seconds: minutes * 60 });
     }
-    else if (a === "s-download") startAIJob(el, "download", { repo: el.dataset.repo, file: el.dataset.file }, () => { loadDisk(true); });
+    else if (a === "s-download") {
+      // Pick where the file goes: the machine that will run it, so it isn't copied over later.
+      // Cordoned (SchedulingDisabled) and not-ready machines can't run a model, so they aren't offered.
+      const mem = (n) => (n.mem_total || 0) + ((NY.gpuMem(n) || {}).total || 0);
+      const disk = (name) => { const dn = ((A.disk && A.disk.nodes) || []).find((x) => x.node === name); const d = dn && (dn.items || []).find((x) => x.kind === "disk"); return d ? d.free : null; };
+      const ok = ((S.d && S.d.nodes) || []).filter((n) => n.ready && !n.unschedulable && n.mem_total >= 1.5 * GiB).sort((x, y) => mem(y) - mem(x));
+      if (!ok.length) { toast("No machine can take the download right now."); return; }
+      const pick = ok.some((n) => n.name === A.dlNode) ? A.dlNode : ok[0].name;
+      const v = await dialog("Download to which machine?", html`<p class="muted small" style="margin-top:0"><span class="mono">${el.dataset.file}</span> is saved on the machine you pick. Pick the one that will run it: a model on another machine is copied over your network first.</p>
+        <label class="field-l">Machine<select class="select" data-v="node">${ok.map((n) => html`<option value="${n.name}" ${n.name === pick ? raw("selected") : ""}>${n.name} · ${NY.gpuMem(n) ? fmt.bytes(n.mem_total, 0) + " RAM + " + fmt.bytes(NY.gpuMem(n).total, 0) + " VRAM" : fmt.bytes(n.mem_total, 0) + " RAM"}${disk(n.name) != null ? " · " + fmt.bytes(disk(n.name), 0) + " disk free" : ""}</option>`)}</select></label>`, "Download");
+      if (v && v.node) { A.dlNode = v.node; startAIJob(el, "download", { repo: el.dataset.repo, file: el.dataset.file, node: v.node }, () => { loadDisk(true); }); }
+    }
     else if (a === "s-plan") startAIJob(el, "plan", { repo: el.dataset.repo, file: el.dataset.file });
     else if (a === "s-chip") { A.search.q = el.dataset.q; const i = $("#s-q"); if (i) i.value = A.search.q; A.search.results = null; runSearch(); }
     else if (a === "s-files") showFiles(el.dataset.repo);
