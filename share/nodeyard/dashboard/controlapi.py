@@ -14,6 +14,7 @@ Endpoints (all JSON):
   GET  /api/v1/search?q=words            Hugging Face GGUF models
   GET  /api/v1/files?repo=owner/name     the GGUF files of one repo, with whether they fit
   GET  /api/v1/jobs?id=ID&since=N        progress lines of a task
+  GET  /api/v1/usage                     requests and tokens (today, total, per model) of this key; the shared key sees every key
 
 The server API key (Authorization: Bearer ...) works for the control API and every model; a signed-in dashboard session works too. Nobody gets in
 without one of them, from any network, because loading a model changes what the whole cluster runs. Deleting
@@ -954,6 +955,10 @@ def register(ctx, args):
         if not key_may_use(h, backend, target):
             return
         key_entry = getattr(h, "v1_key", None)
+        srv_store = getattr(getattr(h, "ctx", None), "apikeys", None)
+        if key_entry is None and getattr(srv_store, "server", None) is not None:
+            key_entry = srv_store.server          # the shared key's usage is counted too (no limits)
+            srv_store.count_request(key_entry)
         if not isinstance(messages, list) or not 1 <= len(messages) <= 4000:
             return openai_error(h, "Send between 1 and 4000 messages.", 400)
         messages = ctxfit.strip_loading([m for m in messages if isinstance(m, dict)] or messages)
@@ -1229,6 +1234,11 @@ def register(ctx, args):
     apikeys.register(ctx, args, model_ids)
     import webtools
     webtools.register(ctx, args)
+    def usage(h, q):
+        """GET /api/v1/usage: requests and tokens today and in total, per model."""
+        h._json(dict(ok=True, **gate_store(h).usage_report(getattr(h, "v1_key", None))))
+
+    ctx.get_routes[PREFIX + "usage"] = usage
     ctx.get_routes.update({PREFIX + "status": status, PREFIX + "targets": targets, PREFIX + "models": models, PREFIX + "search": search, PREFIX + "files": files, PREFIX + "jobs": job})
     ctx.post_routes.update({PREFIX + "models/load": load, PREFIX + "models/unload": unload, PREFIX + "models/download": download})
     ctx.post_routes[PREFIX + "chat/completions"] = chat_completions

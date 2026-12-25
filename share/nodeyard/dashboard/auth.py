@@ -86,6 +86,20 @@ class Auth:
             self.sessions[token] = now + SESSION_SECONDS
             return token
 
+    def check(self, ip, supplied, now=None, public=False):
+        """Is SUPPLIED the password? Counts toward the same lock-out as sign-in, makes no session."""
+        now = now or time.time()
+        ok = hmac.compare_digest(self._canon(supplied).encode(), self.key.encode())
+        with self.lock:
+            self._prune(now)
+            if ok:
+                self.failures.pop(ip, None)
+            else:
+                self.failures.setdefault(ip, []).append(now)
+                if public:
+                    self.all_failures.append(now)
+        return ok
+
     def valid(self, token, now=None):
         if not token:
             return False

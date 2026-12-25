@@ -24,6 +24,7 @@ import time
 FILE = "apikeys.json"
 MAX_KEYS = 100
 MAX_MODELS = 200
+UNLOCK_SECONDS = 600   # how long the API keys card stays open after the password
 PERMS = (
     ("chat", "Chat", "Send chats to the models it may use (and the web search tool)."),
     ("list", "See models", "See which models exist, what is loaded and task progress."),
@@ -39,6 +40,7 @@ ROUTE_PERMS = {
     ("GET", "jobs"): "list", ("GET", "search"): "list", ("GET", "files"): "list",
     ("POST", "models/load"): "load", ("POST", "models/unload"): "load",
     ("POST", "models/download"): "download",
+    ("GET", "usage"): "list",
 }
 ID_RE = re.compile(r"^k_[0-9a-f]{8}$")
 SAVE_EVERY = 10.0      # usage is written within this many seconds (settings changes at once)
@@ -147,8 +149,13 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
         self.keys = []
+        self.server = {"id": "server", "name": "Server key"}   # usage of the shared key (and signed-in API calls)
         self.recent = {}          # id -> request times in the last minute (not saved)
         self.dirty_at = 0.0
+        # The full keys, so Settings can show them again after the password: a separate root-only file,
+        # apikeys.json itself keeps only hashes. Keys made before this was kept have no entry here.
+        self.secrets_path = os.path.join(os.path.dirname(path), "apikeys-secrets.json")
+        self.secrets = {}
         self._load()
         self._flusher = None
 
@@ -174,10 +181,21 @@ class Store:
                 data = json.load(f)
             keys = data.get("keys", []) if isinstance(data, dict) else []
             self.keys = [k for k in keys if isinstance(k, dict) and ID_RE.match(str(k.get("id", ""))) and k.get("hash")]
+            srv = data.get("server") if isinstance(data, dict) else None
+            if isinstance(srv, dict) and isinstance(srv.get("usage"), dict):
+                self.server["usage"] = srv["usage"]
         except FileNotFoundError:
             self.keys = []
         except (OSError, ValueError):
             self.keys = []
+        try:
+            with open(self.secrets_path, encoding="utf-8") as f:
+                data = json.load(f)
+            ids = {k["id"] for k in self.keys}
+            self.secrets = {i: v for i, v in (data.items() if isinstance(data, dict) else ())
+                            if i in ids and isinstance(v, str) and v.startswith("ny_")}
+        except (OSError, ValueError):
+            self.secrets = {}
 
     def _save(self):
         d = os.path.dirname(self.path)
@@ -186,9 +204,19 @@ class Store:
         tmp = self.path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"keys": self.keys}, f, indent=1, sort_keys=True)
+            json.dump({"keys": self.keys, "server": {"usage": self.server.get("usage") or {}}}, f, indent=1, sort_keys=True)
         os.replace(tmp, self.path)
         self.dirty_at = 0.0
+
+    def _save_secrets(self):
+        d = os.path.dirname(self.secrets_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = self.secrets_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.secrets, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.secrets_path)
 
     def _maybe_save(self):
         now = time.time()
@@ -218,7 +246,9 @@ class Store:
 
     def public(self, k):
         self._usage(k)
-        return {f: k.get(f) for f in ("id", "name", "prefix", "created", "last_used", "disabled", "models", "perms", "limits", "usage")}
+        out = {f: k.get(f) for f in ("id", "name", "prefix", "created", "last_used", "disabled", "models", "perms", "limits", "usage")}
+        out["revealable"] = k.get("id") in self.secrets
+        return out
 
     def list(self):
         with self.lock:
@@ -249,6 +279,25 @@ class Store:
             self._usage(k)
             self.keys.append(k)
             self._save()
+            self.secrets[key_id] = secret
+            self._save_secrets()
+            return secret, json.loads(json.dumps(self.public(k)))
+
+    def reveal(self, key_id):
+        """The full key, or None for a key made before full keys were kept."""
+        with self.lock:
+            k = self._find(str(key_id or ""))
+            return self.secrets.get(k["id"])
+
+    def roll(self, key_id):
+        """A new secret for the key (same name, permissions and usage); the old one stops working."""
+        secret = "ny_" + secrets.token_urlsafe(30)[:40]
+        with self.lock:
+            k = self._find(str(key_id or ""))
+            k["prefix"], k["hash"] = secret[:10], _hash(secret)
+            self._save()
+            self.secrets[k["id"]] = secret
+            self._save_secrets()
             return secret, json.loads(json.dumps(self.public(k)))
 
     def update(self, body):
@@ -275,6 +324,8 @@ class Store:
             self.keys.remove(k)
             self.recent.pop(k["id"], None)
             self._save()
+            if self.secrets.pop(k["id"], None) is not None:
+                self._save_secrets()
 
     def reset_usage(self, key_id):
         with self.lock:
@@ -334,6 +385,30 @@ class Store:
             k["last_used"] = int(now)
             self._maybe_save()
             return ""
+
+    def count_request(self, k, now=None):
+        """Counts one request with no limits (the shared key has none)."""
+        now = time.time() if now is None else now
+        with self.lock:
+            u = self._usage(k, now)
+            u["today"]["requests"] += 1
+            u["total"]["requests"] += 1
+            k["last_used"] = int(now)
+            self._maybe_save()
+
+    def usage_report(self, k=None):
+        """What GET /api/v1/usage answers: one named key's own usage, or (k None: the shared key or a
+        signed-in session) the shared key's usage plus every named key's."""
+        with self.lock:
+            if k is not None:
+                self._usage(k)
+                return json.loads(json.dumps({"key": {f: k.get(f) for f in ("name", "prefix", "last_used", "limits", "usage")}}))
+            self._usage(self.server)
+            for x in self.keys:
+                self._usage(x)
+            return json.loads(json.dumps({
+                "key": {"name": "Server key", "last_used": self.server.get("last_used"), "limits": {}, "usage": self.server["usage"]},
+                "keys": [{f: x.get(f) for f in ("name", "prefix", "last_used", "disabled", "limits", "usage")} for x in self.keys]}))
 
     def touch(self, k, now=None):
         with self.lock:
@@ -407,6 +482,32 @@ def register(ctx, args, models_fn=None):
     store.start_flusher()
     ctx.apikeys = store
 
+    unlocks = {}   # sha256(session) -> expiry: browsers that typed the password for this card lately
+    ulock = threading.Lock()
+
+    def who(h):
+        ident = h._token() if hasattr(h, "_token") else ""
+        if not ident and hasattr(h, "_cookie"):
+            ident = h._cookie("nd_remember") or ""
+        ident = ident or "ip:" + str((getattr(h, "client_address", None) or ("",))[0])
+        return hashlib.sha256(ident.encode()).hexdigest()
+
+    def unlocked(h):
+        if getattr(h.ctx, "auth", None) is None:   # no dashboard password: nothing to ask for
+            return UNLOCK_SECONDS
+        now = time.time()
+        with ulock:
+            for t in [t for t, e in unlocks.items() if e < now]:
+                del unlocks[t]
+            exp = unlocks.get(who(h))
+        return int(exp - now) if exp else 0
+
+    def locked(h):
+        if unlocked(h):
+            return False
+        h._json({"ok": False, "locked": True, "error": "Type the dashboard password to see or change API keys."}, 403)
+        return True
+
     def answer(h, fn):
         try:
             fn()
@@ -414,34 +515,90 @@ def register(ctx, args, models_fn=None):
             h._json({"ok": False, "error": str(e)}, 404 if "No API key" in str(e) else 400)
 
     def listing(h, q):
+        left = unlocked(h)
+        perms_list = [{"id": i, "label": label, "help": hlp} for i, label, hlp in PERMS]
+        if not left:
+            h._json({"ok": True, "locked": True, "count": len(store.keys), "keys": [], "models": [], "perms": perms_list})
+            return
         names = []
         if models_fn is not None:
             try:
                 names = models_fn()
             except Exception:  # noqa: BLE001 -- the key list still shows without the model list
                 names = []
-        h._json({"ok": True, "keys": store.list(), "models": names,
-                 "perms": [{"id": i, "label": label, "help": hlp} for i, label, hlp in PERMS]})
+        h._json({"ok": True, "locked": False, "unlocked_for": left, "keys": store.list(), "models": names, "perms": perms_list,
+                 "server": store.usage_report()["key"]})
+
+    def unlock(h, body):
+        auth = getattr(h.ctx, "auth", None)
+        if auth is None:
+            return h._json({"ok": True, "unlocked_for": UNLOCK_SECONDS})
+        fwd = h._forwarded() if hasattr(h, "_forwarded") else None
+        ip = ("internet:" + fwd) if fwd else str(h.client_address[0])
+        wait = auth.retry_after(ip, public=fwd is not None)
+        if wait:
+            return h._json({"ok": False, "error": "Too many wrong passwords. Try again in %d seconds." % wait, "wait": wait}, 429)
+        if not auth.check(ip, str(body.get("password", ""))[:200], public=fwd is not None):
+            time.sleep(0.4)
+            return h._json({"ok": False, "error": "That isn't the right password."}, 401)
+        with ulock:
+            unlocks[who(h)] = time.time() + UNLOCK_SECONDS
+        h._json({"ok": True, "unlocked_for": UNLOCK_SECONDS})
+
+    def relock(h, body):
+        with ulock:
+            unlocks.pop(who(h), None)
+        h._json({"ok": True})
+
+    def reveal(h, body):
+        if locked(h):
+            return
+        def go():
+            secret = store.reveal(body.get("id"))
+            if secret is None:
+                h._json({"ok": False, "error": "This key was made before full keys were kept, so it can't be shown. "
+                                               "Use New secret to get one you can see (apps using the old one must change)."}, 404)
+            else:
+                h._json({"ok": True, "key": secret})
+        answer(h, go)
+
+    def roll(h, body):
+        if locked(h):
+            return
+        def go():
+            secret, entry = store.roll(body.get("id"))
+            h._json({"ok": True, "key": secret, "entry": entry})
+        answer(h, go)
 
     def create(h, body):
+        if locked(h):
+            return
         def go():
             secret, entry = store.create(body)
             h._json({"ok": True, "key": secret, "entry": entry})
         answer(h, go)
 
     def update(h, body):
+        if locked(h):
+            return
         answer(h, lambda: h._json({"ok": True, "entry": store.update(body)}))
 
     def delete(h, body):
+        if locked(h):
+            return
         def go():
             store.delete(body.get("id"))
             h._json({"ok": True})
         answer(h, go)
 
     def reset(h, body):
+        if locked(h):
+            return
         answer(h, lambda: h._json({"ok": True, "entry": store.reset_usage(body.get("id"))}))
 
     ctx.get_routes["/api/apikeys"] = listing
     ctx.post_routes.update({"/api/apikeys/create": create, "/api/apikeys/update": update,
-                            "/api/apikeys/delete": delete, "/api/apikeys/reset-usage": reset})
+                            "/api/apikeys/delete": delete, "/api/apikeys/reset-usage": reset,
+                            "/api/apikeys/unlock": unlock, "/api/apikeys/lock": relock,
+                            "/api/apikeys/reveal": reveal, "/api/apikeys/roll": roll})
     return store
