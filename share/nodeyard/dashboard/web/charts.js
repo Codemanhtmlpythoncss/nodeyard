@@ -95,6 +95,30 @@
   const mhz = (v) => (v == null || isNaN(v) ? "–" : v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 2).replace(/0$/, "") + " GHz" : Math.round(v) + " MHz");
   const temp = (v) => (v == null || isNaN(v) ? "–" : Math.round(v) + " °C");
   NY.fmt = { bytes, rate, cores, num, pct, dur, ago, clock, shortClock, mhz, temp };
+  // A node's video memory (separate graphics cards only: a built-in GPU shares the RAM). Live numbers
+  // from the node agent when it has them, else the card size the hardware scan saw. null = no card.
+  NY.gpuMem = (n) => {
+    const hw = (n && n.hw) || {}, live = (hw.gpu_live || []).filter((g) => g.mem_total);
+    if (live.length) return { used: live.reduce((a, g) => a + (g.mem_used || 0), 0), total: live.reduce((a, g) => a + g.mem_total, 0) };
+    const total = ((hw.hardware || {}).gpus || hw.gpus || []).filter((g) => !g.boot && g.vram).reduce((a, g) => a + g.vram, 0);
+    if (total) return { used: null, total };
+    const mib = +((n && n.labels) || {})["nodeyard.io/gpu-vram-mib"];
+    return mib > 0 ? { used: null, total: mib * 1048576 } : null;
+  };
+  // How full RAM + VRAM is together (just RAM when there's no card or no live VRAM number).
+  NY.memFrac = (n) => {
+    const g = NY.gpuMem(n);
+    if (!n || !n.mem_total) return null;
+    if (!g || g.used == null) return n.mem_used != null ? n.mem_used / n.mem_total : null;
+    return n.mem_used != null ? (n.mem_used + g.used) / (n.mem_total + g.total) : null;
+  };
+  // "RAM + VRAM" text: the total first, then each part. Plain RAM text when there's no card.
+  NY.memText = (n) => {
+    const g = NY.gpuMem(n), ram = bytes(n.mem_used) + " / " + bytes(n.mem_total);
+    if (!g) return ram;
+    const used = n.mem_used != null && g.used != null ? bytes(n.mem_used + g.used) : "–";
+    return used + " / " + bytes((n.mem_total || 0) + g.total) + " (RAM " + ram + " · VRAM " + (g.used != null ? bytes(g.used) : "–") + " / " + bytes(g.total) + ")";
+  };
 
   const level = (f) => (f >= 0.9 ? "bad" : f >= 0.75 ? "warn" : "");
   NY.level = level;

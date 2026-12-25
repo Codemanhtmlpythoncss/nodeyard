@@ -259,7 +259,7 @@
   const empty = (title, sub) => html`<div class="empty"><b>${title}</b>${sub || ""}</div>`;
   const card = (title, body, right, cls) => html`<section class="card ${cls || ""}"><h3>${title}${right ? html`<span class="right">${right}</span>` : ""}</h3>${body}</section>`;
   const cpuText = (n) => fmt.cores(n.cpu_used) + " / " + n.cpu_cores + " cores";
-  const memText = (n) => fmt.bytes(n.mem_used) + " / " + fmt.bytes(n.mem_total);
+  const memText = NY.memText;
   const frac = (a, b) => (a != null && b ? a / b : null);
 
   function histPts() { const from = nowSrv() - S.range; return S.hist.filter((p) => p.t >= from); }
@@ -312,7 +312,7 @@
         ${kpi("Nodes", html`${t.nodes_ready}<small> / ${t.nodes} ready</small>`, t.nodes_ready === t.nodes ? (recoveringNodes.length ? recoveringNodes.length + " recently recovered" : "Every node is healthy") : [checkingNodes.length ? checkingNodes.length + " checking in" : "", confirmedDown > 0 ? confirmedDown + " not ready" : ""].filter(Boolean).join(" · "), donut(frac(t.nodes_ready, t.nodes), { label: t.nodes_ready + "/" + t.nodes, color: transientNodes ? "var(--warn)" : t.nodes_ready === t.nodes ? "var(--good)" : "var(--bad)" }))}
         ${kpi("Pods", html`${t.pods_running}<small> running</small>`, t.pods + " total" + (bad ? " · " + bad + " not running" : "") + " · room for " + fmt.num(t.pods_capacity), donut(frac(t.pods_running, t.pods), { color: bad ? "var(--warn)" : "var(--good)" }))}
         ${kpi("CPU", html`${fmt.cores(t.cpu_used)}<small> of ${fmt.num(t.cpu_total)} cores</small>`, fmt.pct(frac(t.cpu_used, t.cpu_total)) + " in use · " + fmt.cores(t.cpu_total - (t.cpu_used || 0)) + " free", donut(frac(t.cpu_used, t.cpu_total)))}
-        ${kpi("Memory", html`${fmt.bytes(t.mem_used)}<small> of ${fmt.bytes(t.mem_total)}</small>`, fmt.pct(frac(t.mem_used, t.mem_total)) + " in use · " + fmt.bytes(t.mem_total - (t.mem_used || 0)) + " free", donut(frac(t.mem_used, t.mem_total)))}
+        ${t.gpu_mem_total ? kpi("Memory", html`${fmt.bytes((t.mem_used || 0) + (t.gpu_mem_used || 0))}<small> of ${fmt.bytes((t.mem_total || 0) + t.gpu_mem_total)}</small>`, "RAM " + fmt.bytes(t.mem_used) + " / " + fmt.bytes(t.mem_total) + " · VRAM " + fmt.bytes(t.gpu_mem_used) + " / " + fmt.bytes(t.gpu_mem_total), donut(frac((t.mem_used || 0) + (t.gpu_mem_used || 0), (t.mem_total || 0) + t.gpu_mem_total))) : kpi("Memory", html`${fmt.bytes(t.mem_used)}<small> of ${fmt.bytes(t.mem_total)}</small>`, fmt.pct(frac(t.mem_used, t.mem_total)) + " in use · " + fmt.bytes(t.mem_total - (t.mem_used || 0)) + " free", donut(frac(t.mem_used, t.mem_total)))}
         ${kpi("Storage", t.disk_total ? html`${fmt.bytes(t.disk_used)}<small> of ${fmt.bytes(t.disk_total)}</small>` : "–", t.disk_total ? fmt.pct(frac(t.disk_used, t.disk_total)) + " used across all nodes" : "Disk usage isn't reported", t.disk_total ? donut(frac(t.disk_used, t.disk_total)) : null)}
         ${gpuKpi(t, kpi)}
         ${kpi("Network", html`↓ ${fmt.rate(t.net_rx_rate)}`, "↑ " + fmt.rate(t.net_tx_rate) + " · all nodes", null, spark(rxS, { color: "var(--accent2)" }))}
@@ -334,7 +334,7 @@
         <div class="head"><i class="dot ${health.cls}"></i><span class="name">${n.name}</span><span class="grow"></span><span class="ip copy" data-copy="${n.internal_ip}">${n.internal_ip}</span></div>
         <div class="muted" style="font-size:12.5px">${n.os}</div>
         <div class="tags">${n.roles.map((r) => chip(r, /control-plane|master|etcd/.test(r) ? "accent" : ""))}${chip(n.arch)}${health.recent || !n.ready ? chip(health.label, health.cls) : ""}${n.unschedulable ? chip("cordoned", "warn") : ""}</div>
-        ${metric("CPU", frac(n.cpu_used, n.cpu_cores), cpuText(n))}${metric("RAM", frac(n.mem_used, n.mem_total), memText(n))}${n.disk_total ? metric("Disk", frac(n.disk_used, n.disk_total), fmt.bytes(n.disk_used, 0) + " / " + fmt.bytes(n.disk_total, 0)) : ""}
+        ${metric("CPU", frac(n.cpu_used, n.cpu_cores), cpuText(n))}${metric(NY.gpuMem(n) ? "RAM + VRAM" : "RAM", NY.memFrac(n), memText(n))}${n.disk_total ? metric("Disk", frac(n.disk_used, n.disk_total), fmt.bytes(n.disk_used, 0) + " / " + fmt.bytes(n.disk_total, 0)) : ""}
         <div class="foot"><span>${n.pods_running}/${n.pods_capacity} pods${n.hw && n.hw.temp_c != null ? " · " + fmt.temp(n.hw.temp_c) : ""}${n.hw && n.hw.freq_mhz ? " · " + fmt.mhz(n.hw.freq_mhz) : ""}</span><span>↓ ${fmt.rate(n.net_rx_rate)} · ↑ ${fmt.rate(n.net_tx_rate)}</span></div></div>`; }));
 
       const withUse = d.pods.filter((p) => p.cpu != null), key = S.topBy;
@@ -391,7 +391,7 @@
       const cap = (label, used, total, f, extra) => html`<div><div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.07em;font-weight:600">${label}</div><div style="font-size:20px;font-weight:700;margin:2px 0 6px">${used}<small class="muted" style="font-size:13px;font-weight:500"> / ${total}</small></div>${bar(f, null, true)}<div class="muted" style="font-size:12px;margin-top:5px">${extra}</div></div>`;
       setHTML($("#nd-cap"), html`<div class="card"><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:22px">
         ${cap("Total CPU", fmt.cores(t.cpu_used), t.cpu_total + " cores", frac(t.cpu_used, t.cpu_total), fmt.pct(frac(t.cpu_used, t.cpu_total)) + " in use")}
-        ${cap("Total memory", fmt.bytes(t.mem_used), fmt.bytes(t.mem_total), frac(t.mem_used, t.mem_total), fmt.pct(frac(t.mem_used, t.mem_total)) + " in use")}
+        ${t.gpu_mem_total ? cap("Total memory", fmt.bytes((t.mem_used || 0) + (t.gpu_mem_used || 0)), fmt.bytes((t.mem_total || 0) + t.gpu_mem_total), frac((t.mem_used || 0) + (t.gpu_mem_used || 0), (t.mem_total || 0) + t.gpu_mem_total), "RAM " + fmt.bytes(t.mem_used) + " / " + fmt.bytes(t.mem_total) + " · VRAM " + fmt.bytes(t.gpu_mem_used) + " / " + fmt.bytes(t.gpu_mem_total)) : cap("Total memory", fmt.bytes(t.mem_used), fmt.bytes(t.mem_total), frac(t.mem_used, t.mem_total), fmt.pct(frac(t.mem_used, t.mem_total)) + " in use")}
         ${cap("Total disk", fmt.bytes(t.disk_used, 0), fmt.bytes(t.disk_total, 0), frac(t.disk_used, t.disk_total), fmt.pct(frac(t.disk_used, t.disk_total)) + " used")}
         ${cap("Pod slots", t.pods_running, fmt.num(t.pods_capacity), frac(t.pods_running, t.pods_capacity), plural(t.pods, "pod") + " scheduled")}</div></div>`);
       const cols = [
@@ -400,7 +400,7 @@
         { k: "roles", t: "Roles", v: (n) => n.roles.join(), r: (n) => html`${n.roles.map((r) => chip(r, /control-plane|master|etcd/.test(r) ? "accent" : ""))}` },
         { k: "ip", t: "IP address", cls: "mono", v: (n) => n.internal_ip.split(".").map((x) => x.padStart(3, "0")).join("."), r: (n) => ip(n.internal_ip) },
         { k: "cpu", t: "CPU", cls: "barcell", v: (n) => frac(n.cpu_used, n.cpu_cores), r: (n) => html`${bar(frac(n.cpu_used, n.cpu_cores))}<small>${cpuText(n)}</small>` },
-        { k: "mem", t: "Memory", cls: "barcell", v: (n) => frac(n.mem_used, n.mem_total), r: (n) => html`${bar(frac(n.mem_used, n.mem_total))}<small>${memText(n)}</small>` },
+        { k: "mem", t: "Memory", cls: "barcell", v: (n) => NY.memFrac(n), r: (n) => html`${bar(NY.memFrac(n))}<small>${memText(n)}</small>` },
         { k: "disk", t: "Disk", cls: "barcell", v: (n) => frac(n.disk_used, n.disk_total), r: (n) => (n.disk_total ? html`${bar(frac(n.disk_used, n.disk_total))}<small>${fmt.bytes(n.disk_used, 0)} / ${fmt.bytes(n.disk_total, 0)}</small>` : "–") },
         ...(d.nodes.some((n) => n.hw) ? [
           { k: "clock", t: "CPU clock", cls: "nowrap", v: (n) => (n.hw ? n.hw.freq_mhz : null), r: (n) => (n.hw && n.hw.freq_mhz ? html`${fmt.mhz(n.hw.freq_mhz)}<div class="sub">of ${fmt.mhz(n.hw.freq_max)}</div>` : "–") },
@@ -848,7 +848,7 @@
           <button class="btn small danger" data-node-remove="${n.name}" ${isControl ? raw("disabled") : ""} title="${isControl ? "The control-plane node runs the cluster and can't be removed here" : "Remove this node from the cluster"}">Remove node…</button></div>
           <div class="grid" style="grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
           <div class="card" style="padding:12px">${donut(frac(n.cpu_used, n.cpu_cores), { size: 78 })}<div class="muted" style="font-size:12px;margin-top:4px">CPU · ${cpuText(n)}</div></div>
-          <div class="card" style="padding:12px">${donut(frac(n.mem_used, n.mem_total), { size: 78 })}<div class="muted" style="font-size:12px;margin-top:4px">Memory · ${memText(n)}</div></div>
+          <div class="card" style="padding:12px">${donut(NY.memFrac(n), { size: 78 })}<div class="muted" style="font-size:12px;margin-top:4px">${NY.gpuMem(n) ? "RAM + VRAM" : "Memory"} · ${memText(n)}</div></div>
           <div class="card" style="padding:12px">${n.disk_total ? donut(frac(n.disk_used, n.disk_total), { size: 78 }) : donut(0, { size: 78, label: "–" })}<div class="muted" style="font-size:12px;margin-top:4px">Disk · ${n.disk_total ? fmt.bytes(n.disk_used, 0) + " / " + fmt.bytes(n.disk_total, 0) : "n/a"}</div></div></div>
           <div class="grid g-2 mt" style="grid-template-columns:1fr">${card("CPU over time", area("n-cpu", cpu.ts, cpu.series, { max: n.cpu_cores, fmt: fmt.cores, height: 150, title: "CPU" }))}${card("Memory over time", area("n-mem", mem.ts, mem.series, { max: n.mem_total, fmt: (v) => fmt.bytes(v), height: 150, title: "Memory" }))}</div>
           <div class="mt">${tempsBlock(n)}</div>

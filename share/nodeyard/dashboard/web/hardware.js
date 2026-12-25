@@ -29,6 +29,8 @@
       { k: "cores", t: "Cores", cls: "num", v: (r) => (r.hw ? r.hw.cpu.threads : r.n.cpu_capacity), r: (r) => (r.hw ? r.hw.cpu.cores + (r.hw.cpu.threads !== r.hw.cpu.cores ? " / " + r.hw.cpu.threads : "") : "–") },
       { k: "clock", t: "Max clock", cls: "num", v: (r) => (r.hw ? r.hw.cpu.max_mhz : null), r: (r) => (r.hw && r.hw.cpu.max_mhz ? fmt.mhz(r.hw.cpu.max_mhz) : "–") },
       { k: "ram", t: "RAM", cls: "num", v: (r) => r.n.mem_total, r: (r) => fmt.bytes(r.n.mem_total, 1) },
+      { k: "vram", t: "VRAM", cls: "num", v: (r) => (NY.gpuMem(r.n) || {}).total || 0, r: (r) => { const g = NY.gpuMem(r.n); return g ? fmt.bytes(g.total, 1) : "–"; } },
+      { k: "memall", t: "RAM + VRAM", cls: "num", v: (r) => (r.n.mem_total || 0) + ((NY.gpuMem(r.n) || {}).total || 0), r: (r) => fmt.bytes((r.n.mem_total || 0) + ((NY.gpuMem(r.n) || {}).total || 0), 1) },
       { k: "memspeed", t: "Memory speed", cls: "num", v: (r) => (r.b ? r.b.mem_copy_all_gbs : null), r: (r) => (r.b ? gbs(r.b.mem_copy_all_gbs) : "–") },
       { k: "cpuscore", t: "CPU score", cls: "num", v: (r) => (r.b ? r.b.cpu_all : null), r: (r) => (r.b ? html`${r.b.cpu_all}<div class="sub">${r.b.cpu_1core} one core</div>` : "–") },
       { k: "disk", t: "Disk read / write", cls: "num", v: (r) => (r.b && r.b.disk ? r.b.disk.read_mbs : null), r: (r) => (r.b && r.b.disk && r.b.disk.read_mbs ? html`${mbs(r.b.disk.read_mbs)}<div class="sub">${mbs(r.b.disk.write_mbs)} write</div>` : "–") },
@@ -57,7 +59,7 @@
             ${b.disk && b.disk.read_mbs ? html`${kv("Disk read", mbs(b.disk.read_mbs))}${kv("Disk write", mbs(b.disk.write_mbs))}${kv("Random reads", fmt.num(b.disk.rand_read_iops) + " IOPS (4 KiB)")}` : kv("Disk", (b.disk && (b.disk.skipped || b.disk.error)) || "–")}` : ""}
         </div>
         <div><div class="section-title" style="margin-top:0">Memory</div>
-          ${kv("RAM", fmt.bytes(hw.memory.total || n.mem_total, 1))}${kv("Swap", hw.memory.swap ? fmt.bytes(hw.memory.swap, 1) : "none")}
+          ${kv("RAM", fmt.bytes(hw.memory.total || n.mem_total, 1))}${NY.gpuMem(n) ? html`${kv("VRAM", fmt.bytes(NY.gpuMem(n).total, 1))}${kv("RAM + VRAM", fmt.bytes((hw.memory.total || n.mem_total || 0) + NY.gpuMem(n).total, 1))}` : ""}${kv("Swap", hw.memory.swap ? fmt.bytes(hw.memory.swap, 1) : "none")}
           <div class="section-title">Disks</div>
           ${hw.disks.length ? hw.disks.map((d) => kv(d.name, html`${d.model || d.vendor || "disk"} · ${fmt.bytes(d.size, 0)} ${chip(d.kind, d.kind.startsWith("NVMe") ? "good" : d.kind.startsWith("HDD") || d.kind.startsWith("SD") ? "warn" : "")}`)) : kv("Disks", "–")}
           <div class="section-title">Network</div>

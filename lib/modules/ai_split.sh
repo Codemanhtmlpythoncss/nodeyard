@@ -2232,6 +2232,15 @@ split_on_nodes() {
         w=$((w + 1))
     done
     kctl --request-timeout=5s create namespace "$SPLIT_HELPER_NS" >/dev/null 2>&1 || true
+    # Finished helpers a killed or timed-out run never deleted (they piled up
+    # by the dozen): anything done and older than 15 minutes goes.
+    local cutoff old
+    if cutoff="$(date -u -d '-15 min' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
+        old="$(kctl --request-timeout=5s -n "$SPLIT_HELPER_NS" get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase} {.metadata.creationTimestamp}{"\n"}{end}' 2>/dev/null |
+            awk -v c="$cutoff" '($2 == "Succeeded" || $2 == "Failed") && $3 < c {print $1}' || true)"
+        # shellcheck disable=SC2086 # pod names, one per word
+        [[ -z "$old" ]] || kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" delete pod $old --wait=false >/dev/null 2>&1 || true
+    fi
     # Each call's pods have their own names and label: the dashboard scans the
     # disks in the background, and two scans must not delete each other's pods.
     local run
