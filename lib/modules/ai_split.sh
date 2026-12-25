@@ -212,11 +212,151 @@ split_local_model_info() {
     node="${found% *}"
     SPLIT_SIZE="${found#* }"
     SPLIT_SHA=""
+    SPLIT_COPY_FROM=""
+    # The machine(s) picked to run it don't have the file: copy it to the
+    # main node first (split_copy_model, in split_apply). With --main that's
+    # the given node; with --nodes and no --main, split_plan picks one of them.
     if [[ -n "$SPLIT_MAIN" && "$SPLIT_MAIN" != "$node" ]]; then
-        ny_die "${SPLIT_FILE} is on ${node}, so ${node} has to be the main node (not ${SPLIT_MAIN})."
+        SPLIT_COPY_FROM="$node"
+        ny_ok "${SPLIT_FILE} is on ${node} ($(split_gib "$SPLIT_SIZE") GiB): it will be copied to ${SPLIT_MAIN} first."
+        return 0
+    fi
+    if [[ -z "$SPLIT_MAIN" && "${#SPLIT_NODES[@]}" -gt 0 ]] && ! ny_in_list "$node" "${SPLIT_NODES[@]}"; then
+        SPLIT_COPY_FROM="$node"
+        ny_ok "${SPLIT_FILE} is on ${node} ($(split_gib "$SPLIT_SIZE") GiB), not on the machines picked: it will be copied to the main one first."
+        return 0
     fi
     SPLIT_MAIN="$node"
     ny_ok "${SPLIT_FILE} is already on ${node} ($(split_gib "$SPLIT_SIZE") GiB): no download needed."
+    return 0
+}
+
+# split_copy_model -- copies SPLIT_FILE from SPLIT_COPY_FROM's disk to the
+# main node's (PLAN_NAMES[0]) over the cluster network: a read-only web
+# server on the node that has it and a resumable fetch on the one that needs
+# it. The old deployment keeps running until the copy is done. Dies if it fails.
+SPLIT_COPY_PORT=8099
+split_copy_model() {
+    local from="${SPLIT_COPY_FROM:-}" to="${PLAN_NAMES[0]}" run src dst ip main mdir srcdir phase w=0 line last=""
+    [[ -n "$from" && "$from" != "$to" ]] || return 0
+    main="$(kctl --request-timeout=5s get namespace "$SPLIT_NS" -o jsonpath='{.metadata.annotations.nodeyard/main}' 2>/dev/null || true)"
+    mdir="$(kctl --request-timeout=5s get namespace "$SPLIT_NS" -o jsonpath='{.metadata.annotations.nodeyard/model-dir}' 2>/dev/null || true)"
+    [[ "$mdir" =~ ^/[A-Za-z0-9._/-]+$ && "$mdir" != *..* ]] || mdir="$SPLIT_DEFAULT_MODEL_DIR"
+    # the same folder the disk scan looked in: the current main node keeps its model where --model-dir said
+    srcdir="$SPLIT_DEFAULT_MODEL_DIR"
+    [[ "$from" == "$main" ]] && srcdir="$mdir"
+    run="$(printf '%s' "$$ ${RANDOM} $(date +%s%N)" | cksum | cut -d' ' -f1)"
+    src="$(ny_k8s_name "copy-src-${run}")"
+    dst="$(ny_k8s_name "copy-dst-${run}")"
+    ny_step "Copying ${SPLIT_FILE} ($(split_gib "$SPLIT_SIZE") GiB) from ${from} to ${to}"
+    kctl --request-timeout=5s create namespace "$SPLIT_HELPER_NS" >/dev/null 2>&1 || true
+    # (a run that is stopped removes them too; the deadline is a backstop: about 2 MB/s plus 15 minutes)
+    SPLIT_COPY_PODS="${src} ${dst}"
+    split_copy_cleanup() {
+        [[ -n "${SPLIT_COPY_PODS:-}" ]] || return 0
+        # shellcheck disable=SC2086 # two pod names
+        kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" delete pod ${SPLIT_COPY_PODS} --ignore-not-found --wait=false >/dev/null 2>&1 || true
+        SPLIT_COPY_PODS=""
+    }
+    NY_EXIT_HOOKS+=("split_copy_cleanup")
+    local deadline=$((SPLIT_SIZE / 2097152 + 900))
+    kctl -n "$SPLIT_HELPER_NS" apply -f - >/dev/null <<YAML || ny_die "Couldn't start the copy on ${from}."
+apiVersion: v1
+kind: Pod
+metadata: {name: ${src}, namespace: ${SPLIT_HELPER_NS}, labels: {app.kubernetes.io/managed-by: nodeyard, nodeyard/run: "${run}", nodeyard/copy: src}}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: ${deadline}
+  nodeSelector: {kubernetes.io/hostname: ${from}}
+  tolerations: [{operator: Exists}]
+  containers:
+  - name: c
+    image: busybox:1.36
+    imagePullPolicy: IfNotPresent
+    command: ["httpd", "-f", "-v", "-p", "${SPLIT_COPY_PORT}", "-h", "/m"]
+    ports: [{containerPort: ${SPLIT_COPY_PORT}}]
+    readinessProbe: {tcpSocket: {port: ${SPLIT_COPY_PORT}}, periodSeconds: 2}
+    volumeMounts: [{name: m, mountPath: /m, readOnly: true}]
+  volumes:
+  - {name: m, hostPath: {path: ${srcdir}, type: Directory}}
+YAML
+    while ((w < 180)); do
+        ip="$(kctl --request-timeout=5s -n "$SPLIT_HELPER_NS" get pod "$src" -o jsonpath='{.status.podIP} {.status.containerStatuses[0].ready}' 2>/dev/null || true)"
+        [[ "$ip" == *" true" ]] && break
+        phase="$(kctl --request-timeout=5s -n "$SPLIT_HELPER_NS" get pod "$src" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        if [[ "$phase" == Failed || "$phase" == Succeeded ]]; then break; fi
+        sleep 2
+        w=$((w + 2))
+    done
+    ip="${ip% true}"
+    if [[ ! "$ip" =~ ^[0-9a-fA-F.:]+$ ]]; then
+        split_copy_cleanup
+        ny_die "The copy couldn't start on ${from} (its helper never became ready)." "Check: kubectl -n ${SPLIT_HELPER_NS} get pods" "$NY_E_PRECONDITION"
+    fi
+    [[ "$ip" == *:* ]] && ip="[${ip}]"
+    kctl -n "$SPLIT_HELPER_NS" apply -f - >/dev/null <<YAML || { split_copy_cleanup; ny_die "Couldn't start the copy on ${to}."; }
+apiVersion: v1
+kind: Pod
+metadata: {name: ${dst}, namespace: ${SPLIT_HELPER_NS}, labels: {app.kubernetes.io/managed-by: nodeyard, nodeyard/run: "${run}", nodeyard/copy: dst}}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: ${deadline}
+  nodeSelector: {kubernetes.io/hostname: ${to}}
+  tolerations: [{operator: Exists}]
+  securityContext: {runAsUser: 0}
+  containers:
+  - name: c
+    image: curlimages/curl:8.15.0
+    imagePullPolicy: IfNotPresent
+    env:
+    - {name: F, value: "${SPLIT_FILE}"}
+    - {name: URL, value: "http://${ip}:${SPLIT_COPY_PORT}/${SPLIT_FILE}"}
+    - {name: SIZE, value: "${SPLIT_SIZE}"}
+    command:
+    - sh
+    - -c
+    - |
+      cd /models || exit 1
+      if [ -f "\$F" ] && [ "\$(stat -c %s "\$F")" = "\$SIZE" ]; then echo "COPIED already there"; exit 0; fi
+      have=\$(stat -c %s "\$F.copying" 2>/dev/null || echo 0)
+      set -- \$(df -Pk /models | tail -1); cap=\$(( \$2 * 1024 )); free=\$(( \$4 * 1024 ))
+      need=\$(( SIZE - have + cap / 10 ))
+      if [ "\$free" -lt "\$need" ]; then
+        echo "NOT ENOUGH DISK: \$(( free / 1073741824 )) GiB free, need \$(( need / 1073741824 )) GiB (the model + the 10% the kubelet keeps free)"
+        exit 3
+      fi
+      ( while :; do echo "progress \$(stat -c %s "\$F.copying" 2>/dev/null || echo 0) \$SIZE"; sleep 10; done ) &
+      P=\$!
+      n=0
+      while [ "\$(stat -c %s "\$F.copying" 2>/dev/null || echo 0)" -lt "\$SIZE" ]; do
+        curl -fsS --connect-timeout 20 -C - -o "\$F.copying" "\$URL" && continue
+        n=\$(( n + 1 )); [ \$n -ge 30 ] && { kill \$P; echo "COPY FAILED: couldn't fetch from the other node"; exit 1; }
+        sleep 5
+      done
+      kill \$P 2>/dev/null
+      if [ "\$(stat -c %s "\$F.copying")" != "\$SIZE" ]; then echo "COPY FAILED: wrong size, deleting it"; rm -f "\$F.copying"; exit 1; fi
+      mv "\$F.copying" "\$F" && sync && echo "COPIED"
+    volumeMounts: [{name: models, mountPath: /models}]
+  volumes:
+  - {name: models, hostPath: {path: ${SPLIT_MODEL_DIR}, type: DirectoryOrCreate}}
+YAML
+    while :; do
+        phase="$(kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" get pod "$dst" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        [[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+        line="$(kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" logs "$dst" --tail=1 2>/dev/null || true)"
+        if [[ "$line" =~ ^progress\ ([0-9]+)\ ([0-9]+)$ && "$line" != "$last" ]]; then
+            last="$line"
+            ny_info "Copied $(split_gib "${BASH_REMATCH[1]}") of $(split_gib "${BASH_REMATCH[2]}") GiB to ${to}"
+        fi
+        sleep 5
+    done
+    line="$(kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" logs "$dst" 2>/dev/null | grep -v '^progress' | tail -3 || true)"
+    split_copy_cleanup
+    if [[ "$phase" != Succeeded ]] || ! grep -q '^COPIED' <<<"$line"; then
+        [[ -z "$line" ]] || printf '%s\n' "$line" >&2
+        ny_die "Copying ${SPLIT_FILE} from ${from} to ${to} failed." "Try again (it carries on where it stopped), or pick ${from} to run it" "$NY_E_PRECONDITION"
+    fi
+    ny_ok "${SPLIT_FILE} is now on ${to}."
     return 0
 }
 
@@ -1242,6 +1382,7 @@ split_parse_flags() {
     SPLIT_MODEL_SPEC="$SPLIT_DEFAULT_MODEL"
     SPLIT_MAIN=""
     SPLIT_NODES=()
+    SPLIT_COPY_FROM=""
     SPLIT_NODEPORT=31435
     SPLIT_CTX=16384
     SPLIT_CTX_MODE="fixed"   # 'max' sizes the context to the free RAM after the plan
@@ -1479,7 +1620,7 @@ split_gib() { awk -v b="$1" 'BEGIN{printf "%.1f", b/1073741824}'; }
 # kubelet starts evicting pods once less than 10% of the disk is free.
 split_disk_check() {
     local node="${PLAN_NAMES[0]}" fs avail cap need floor gib
-    [[ "${SPLIT_LOCAL:-0}" -eq 1 ]] && return 0 # (already on that disk)
+    [[ "${SPLIT_LOCAL:-0}" -eq 1 && -z "${SPLIT_COPY_FROM:-}" ]] && return 0 # (already on that disk)
     if [[ "$SPLIT_MODEL_DIR" != "$SPLIT_DEFAULT_MODEL_DIR" ]]; then
         echo "(Disk space in ${SPLIT_MODEL_DIR} is checked by the download itself.)"
         return 0
@@ -1529,12 +1670,14 @@ split_apply() {
     fi
     split_manifest "$manifest"
     if [[ "$NY_DRY_RUN" -eq 1 ]]; then
+        [[ -z "${SPLIT_COPY_FROM:-}" || "$SPLIT_COPY_FROM" == "${PLAN_NAMES[0]}" ]] || ny_plan_add copy "Copy ${SPLIT_FILE} from ${SPLIT_COPY_FROM} to ${PLAN_NAMES[0]}"
         ny_plan_add apply "Apply the split-model deployment (main node ${PLAN_NAMES[0]})"
         ny_info "[dry-run] would apply:"
         ny_redact "$(cat "$manifest")" >&2
         printf '\n' >&2
         return 0
     fi
+    if ! ny_simulating; then split_copy_model; fi
     local made_ns=0
     if kctl get namespace "$SPLIT_NS" >/dev/null 2>&1; then
         kctl -n "$SPLIT_NS" delete deployment,service,networkpolicy,secret --all --wait=true >/dev/null 2>&1 || true
@@ -2952,8 +3095,14 @@ ai_split_switch() {
     }
     if [[ "$NY_DRY_RUN" -eq 1 ]]; then
         [[ -z "$old" ]] || ny_plan_add delete "Unload ${old}$([[ $keep_old -eq 0 && "$old" != "$SPLIT_FILE" ]] && echo ' and delete its files on every node' || true)"
+        [[ -z "${SPLIT_COPY_FROM:-}" ]] || ny_plan_add copy "Copy ${SPLIT_FILE} from ${SPLIT_COPY_FROM} to ${PLAN_NAMES[0]}"
         ny_plan_add apply "Run ${SPLIT_FILE} (main node ${PLAN_NAMES[0]})"
         return 0
+    fi
+    # copy first, so the old model keeps answering until the new file is in place
+    if ! ny_simulating; then
+        split_copy_model
+        SPLIT_COPY_FROM=""
     fi
     if [[ -n "$old" ]]; then
         echo "Unloading ${old}..."

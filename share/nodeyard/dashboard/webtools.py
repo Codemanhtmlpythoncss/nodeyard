@@ -19,13 +19,15 @@ _busy = threading.BoundedSemaphore(2)
 
 
 class WebError(Exception):
-    pass
+    def __init__(self, message, status=502):
+        super().__init__(message)
+        self.status = status
 
 
 def research(query, demo=False):
     query = " ".join(str(query or "").split())[:300]
     if not query:
-        raise WebError("Nothing to search for.")
+        raise WebError("Nothing to search for.", 400)
     if demo:
         return {"ok": True, "text": "[1] Demo result (https://example.com/demo)\nThis is a demo: nothing was searched.", "sources": [{"title": "Demo result", "url": "https://example.com/demo"}]}
     try:
