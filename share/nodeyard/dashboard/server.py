@@ -85,7 +85,7 @@ PUBLIC_FILES = ("/login", "/login.html", "/login.js", "/style.css", "/theme.js",
 # API key; the rest of the dashboard and its API stay off the internet.
 PUBLIC_API_PREFIX = "/public-api/v1"
 PUBLIC_API = {
-    "GET": ("/api/v1/status", "/api/v1/targets", "/api/v1/models", "/api/v1/jobs"),
+    "GET": ("/api/v1/status", "/api/v1/targets", "/api/v1/models", "/api/v1/jobs", "/api/v1/usage"),
     "POST": ("/api/v1/chat/completions", "/api/v1/models/load", "/api/v1/models/unload"),
 }
 CSP = ("default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; "

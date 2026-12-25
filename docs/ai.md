@@ -8,8 +8,11 @@ nodes (experimental).
 
 The dashboard exposes a key-protected gateway at `/api/v1`. Use it as the
 OpenAI-compatible base URL (for example, in Hermes: `https://<dashboard-host>/api/v1`)
-and use the shared server API key as the API key.
+and use the shared server API key as the API key. A full example script is in
+[examples/api-example.py](examples/api-example.py).
 
+- `GET /api/v1/usage` gives requests and tokens (today, total, per model) for the key you call with;
+  the shared server key sees its own usage and every named key's.
 - `GET /api/v1/models` returns an OpenAI model list in `data[]`, plus Nodeyard's
   existing `models` and `downloads` inventory fields. Installed Ollama models
   and downloaded split GGUFs remain listed while unloaded; `data[].nodeyard`

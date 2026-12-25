@@ -74,6 +74,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(pub["usage"]["by_model"]["qwen"], {"requests": 1, "tokens": 110})
         self.assertEqual(self.store.reset_usage(entry["id"])["usage"]["total"]["requests"], 0)
 
+    def test_server_key_usage(self):
+        srv = self.store.server
+        self.store.count_request(srv)
+        self.store.record(srv, "qwen", 10, 5)
+        secret, entry = self.store.create({"name": "app"})
+        rep = self.store.usage_report()
+        self.assertEqual(rep["key"]["usage"]["total"], {"requests": 1, "prompt_tokens": 10, "completion_tokens": 5})
+        self.assertEqual([k["name"] for k in rep["keys"]], ["app"])
+        self.assertNotIn("hash", json.dumps(rep))
+        self.assertIsNone(self.store.match("server"))
+        self.store.flush()
+        again = apikeys.Store(self.store.path)    # kept over a restart, never a key
+        self.assertEqual(again.server["usage"]["total"]["requests"], 1)
+        self.assertEqual(len(again.keys), 1)
+        own = self.store.usage_report(self.store.match(secret))
+        self.assertEqual(own["key"]["name"], "app")
+        self.assertNotIn("keys", own)
+
     def test_disabled_key(self):
         _, entry = self.store.create({"name": "a"})
         self.store.update({"id": entry["id"], "disabled": True})
@@ -90,6 +108,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(apikeys.route_perm("GET", "/api/v1/models?x=1"), "list")
         self.assertEqual(apikeys.route_perm("POST", "/api/v1/models/download"), "download")
         self.assertIsNone(apikeys.route_perm("GET", "/api/v1/chats"))
+        self.assertEqual(apikeys.route_perm("GET", "/api/v1/usage"), "list")
 
 
 class GateTests(unittest.TestCase):
@@ -161,6 +180,40 @@ class RoutesTests(unittest.TestCase):
         self.assertEqual(h.sent[1], 404)
         ctx.post_routes["/api/apikeys/delete"](h, {"id": kid})
         self.assertTrue(h.sent[0]["ok"])
+
+    def test_password_unlocks_card(self):
+        import auth
+        ctx = SimpleNamespace(get_routes={}, post_routes={}, auth=auth.Auth("correct horse battery"))
+        apikeys.register(ctx, SimpleNamespace(state_dir=tempfile.mkdtemp()), lambda: [])
+        h = _Handler(ctx, "/api/apikeys")
+        h._token = lambda: "session-a"
+        ctx.get_routes["/api/apikeys"](h, {})
+        self.assertTrue(h.sent[0]["locked"])
+        self.assertEqual(h.sent[0]["keys"], [])
+        ctx.post_routes["/api/apikeys/create"](h, {"name": "x"})
+        self.assertEqual(h.sent[1], 403)
+        ctx.post_routes["/api/apikeys/unlock"](h, {"password": "wrong"})
+        self.assertEqual(h.sent[1], 401)
+        ctx.post_routes["/api/apikeys/unlock"](h, {"password": "correct horse battery"})
+        self.assertTrue(h.sent[0]["ok"])
+        ctx.post_routes["/api/apikeys/create"](h, {"name": "x"})
+        secret, kid = h.sent[0]["key"], h.sent[0]["entry"]["id"]
+        ctx.post_routes["/api/apikeys/reveal"](h, {"id": kid})
+        self.assertEqual(h.sent[0]["key"], secret)
+        other = _Handler(ctx, "/api/apikeys/reveal")   # another browser hasn't typed it
+        other._token = lambda: "session-b"
+        ctx.post_routes["/api/apikeys/reveal"](other, {"id": kid})
+        self.assertEqual(other.sent[1], 403)
+        ctx.post_routes["/api/apikeys/roll"](h, {"id": kid})
+        new = h.sent[0]["key"]
+        self.assertNotEqual(new, secret)
+        self.assertIsNone(ctx.apikeys.match(secret))
+        self.assertEqual(ctx.apikeys.match(new)["id"], kid)
+        self.assertNotIn(new, Path(ctx.apikeys.path).read_text())
+        self.assertEqual(oct(os.stat(ctx.apikeys.secrets_path).st_mode & 0o777), "0o600")
+        ctx.post_routes["/api/apikeys/lock"](h, {})
+        ctx.get_routes["/api/apikeys"](h, {})
+        self.assertTrue(h.sent[0]["locked"])
 
 
 if __name__ == "__main__":

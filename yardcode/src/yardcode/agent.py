@@ -114,6 +114,7 @@ class Agent:
         self._tools_cache = None
         self._tools_key = None
         self.turns_in_run = 0
+        self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
         self.music_on = False
 
     # ---- prompt ------------------------------------------------------------------------------------------
@@ -257,6 +258,7 @@ class Agent:
         self.stop.clear()
         self.recent_fail = {}
         self.turns_in_run = 0
+        self.todo_streak = 0
         if not self.music_on and MUSIC_WORDS.search(text or ""):
             self.music_on = True
         if self.depth == 0:
@@ -376,6 +378,12 @@ class Agent:
                 if not content.strip() and comp.finish == "length":
                     self.fe.warn("The model ran out of room before answering (context full or max reply length reached).")
                 return final
+            # Small models can get stuck rewriting their task list instead of working: count the turns
+            # that did nothing else, so _exec refuses TodoWrite on the third one.
+            if all(c["function"]["name"] == "TodoWrite" for c in calls):
+                self.todo_streak += 1
+            else:
+                self.todo_streak = 0
             for call in calls:
                 if self.stop.is_set():
                     self._close_pending_calls()
@@ -459,6 +467,12 @@ class Agent:
             res = Result("Unknown tool %r. Available tools: %s" % (name, ", ".join(self.tools)), error=True, summary="Unknown tool")
             fe.tool_use(cid, name, "%s(?)" % name, {}, self.depth)
             fe.tool_result(cid, name, res, self.depth)
+            return self._tool_msg(call, res.text)
+        if tool.name == "TodoWrite" and getattr(self, "todo_streak", 0) > 2:
+            res = Result("TodoWrite is paused: you have updated the task list several times in a row without doing any of the work. "
+                         "Do the current task now with the other tools, or give your answer.", error=True, summary="Paused")
+            fe.tool_use(cid, tool.name, "TodoWrite(...)", {}, self.depth)
+            fe.tool_result(cid, tool.name, res, self.depth)
             return self._tool_msg(call, res.text)
         try:
             args = parse_args(call["function"].get("arguments"))
