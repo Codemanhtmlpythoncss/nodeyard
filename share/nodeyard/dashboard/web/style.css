@@ -538,7 +538,20 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .avatar { flex: none; width: 32px; height: 32px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line2); display: grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--accent); }
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
 .md p { margin: 0 0 .75em; } .md ul, .md ol { margin: 0 0 .75em; padding-left: 1.4em; } .md li { margin: .15em 0; }
-.md h3, .md h4, .md h5, .md h6 { margin: 1em 0 .4em; font-size: 1.05em; }
+.md h3 { margin: 1.1em 0 .45em; font-size: 1.3em; } .md h4 { margin: 1em 0 .4em; font-size: 1.15em; } .md h5, .md h6 { margin: 1em 0 .4em; font-size: 1.02em; }
+.md del { opacity: .7; }
+.mdtable { margin: .3em 0 .9em; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+.mdtable table { border-collapse: collapse; width: 100%; font-size: .94em; }
+.mdtable th, .mdtable td { padding: 7px 11px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.mdtable th { background: var(--panel2); font-weight: 650; white-space: nowrap; } .mdtable tr:last-child td { border-bottom: 0; }
+.mdtable tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--panel2) 40%, transparent); }
+.tmath { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", Cambria, "Times New Roman", serif; font-size: 1.06em; white-space: nowrap; }
+.tmath i { font-style: italic; } .tmath .ttext { font-style: normal; } .tmath sub, .tmath sup { font-size: .72em; line-height: 0; }
+.tmath-wrap { margin: .5em 0 .9em; overflow-x: auto; text-align: center; padding: 4px 0; } .tmath.block { font-size: 1.18em; display: inline-block; }
+.tfrac { display: inline-flex; flex-direction: column; vertical-align: middle; text-align: center; margin: 0 .15em; }
+.tfrac > span { padding: 0 .2em; line-height: 1.25; } .tfrac > span:first-child { border-bottom: 1px solid currentColor; } .tfrac.nobar > span:first-child { border-bottom: 0; }
+.tmath:not(.block) .tfrac { font-size: .85em; }
+.tsqrt { border-top: 1px solid currentColor; padding: 0 .1em; }
 .md code { font: .9em var(--mono); background: var(--panel2); padding: .12em .4em; border-radius: 6px; }
 .md blockquote { margin: 0 0 .75em; padding: 2px 12px; border-left: 3px solid var(--line2); color: var(--muted); }
 .md a { text-decoration: underline; } .md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }

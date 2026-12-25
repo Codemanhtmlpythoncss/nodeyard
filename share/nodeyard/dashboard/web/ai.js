@@ -286,10 +286,89 @@
   const splitState = () => (S.d && S.d.ai && S.d.ai.split) || null;
   const findTarget = (id) => targetList().find((t) => t.id === id);
 
+  // ------------------------------------------------------------------ math (LaTeX the models write: \[..\], \(..\), $..$, $$..$$)
+  // A small TeX-to-HTML reader: fractions, roots, sub/superscripts, \text, Greek and the usual symbols. No library.
+  // @@tex-start
+  const TEX_SYM = { alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε", varepsilon: "ε", zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ", lambda: "λ", mu: "μ", nu: "ν",
+    xi: "ξ", pi: "π", rho: "ρ", sigma: "σ", tau: "τ", upsilon: "υ", phi: "φ", varphi: "φ", chi: "χ", psi: "ψ", omega: "ω", Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
+    Sigma: "Σ", Phi: "Φ", Psi: "Ψ", Omega: "Ω", sum: "∑", prod: "∏", int: "∫", oint: "∮", infty: "∞", cdot: "·", times: "×", div: "÷", pm: "±", mp: "∓", le: "≤", leq: "≤", ge: "≥", geq: "≥",
+    ne: "≠", neq: "≠", approx: "≈", sim: "∼", equiv: "≡", propto: "∝", to: "→", rightarrow: "→", leftarrow: "←", Rightarrow: "⇒", Leftarrow: "⇐", leftrightarrow: "↔", iff: "⇔", implies: "⇒",
+    in: "∈", notin: "∉", subset: "⊂", subseteq: "⊆", supset: "⊃", cup: "∪", cap: "∩", emptyset: "∅", forall: "∀", exists: "∃", partial: "∂", nabla: "∇", ldots: "…", dots: "…", cdots: "⋯",
+    vdots: "⋮", circ: "∘", deg: "°", angle: "∠", perp: "⊥", parallel: "∥", mid: "|", lvert: "|", rvert: "|", vert: "|", Vert: "‖", langle: "⟨", rangle: "⟩", lceil: "⌈", rceil: "⌉", lfloor: "⌊",
+    rfloor: "⌋", neg: "¬", land: "∧", lor: "∨", wedge: "∧", vee: "∨", oplus: "⊕", otimes: "⊗", star: "⋆", ast: "∗", prime: "′", hbar: "ℏ", ell: "ℓ", Re: "ℜ", Im: "ℑ", aleph: "ℵ",
+    quad: "\u2003", qquad: "\u2003\u2003", ",": "\u2009", ";": "\u2005", ":": "\u2005", "!": "", " ": " ", "{": "{", "}": "}", "%": "%", "_": "_", "&": "&", "#": "#", "$": "$", "|": "‖" };
+  const TEX_WORD = new Set(["log", "ln", "exp", "sin", "cos", "tan", "sec", "csc", "cot", "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "max", "min", "lim", "sup", "inf", "det", "gcd", "arg", "Pr", "mod"]);
+  const TEX_TEXT = new Set(["text", "textrm", "textit", "textbf", "mathrm", "mathbf", "mathit", "mathsf", "mathtt", "operatorname", "mbox", "mathbb", "mathcal"]);
+  const TEX_SKIP = new Set(["left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "displaystyle", "textstyle", "limits", "nolimits", "begin", "end"]);
+  function texHTML(src) {
+    let i = 0;
+    const s = String(src || "");
+    const word = () => { let w = ""; while (i < s.length && /[a-zA-Z]/.test(s[i])) w += s[i++]; return w; };
+    const raw = () => {   // the text of a {group}, for \text{...}
+      while (s[i] === " ") i++;
+      if (s[i] !== "{") return s[i++] || "";
+      let d = 0, out = ""; i++;
+      while (i < s.length) { const c = s[i++]; if (c === "{") d++; else if (c === "}") { if (!d--) break; } out += c; }
+      return out;
+    };
+    const atom = () => {  // one argument: {group}, \command or a character
+      while (s[i] === " ") i++;
+      if (s[i] === "{") { i++; return seq(true); }
+      return one();
+    };
+    function cmd() {
+      i++;   // the backslash
+      let name = word();
+      if (!name) name = s[i++] || "";
+      if (name === "\\") return "<br>";
+      if (name === "frac" || name === "dfrac" || name === "tfrac" || name === "cfrac") { const a = atom(), b = atom(); return '<span class="tfrac"><span>' + a + "</span><span>" + b + "</span></span>"; }
+      if (name === "binom") { const a = atom(), b = atom(); return '(<span class="tfrac nobar"><span>' + a + "</span><span>" + b + "</span></span>)"; }
+      if (name === "sqrt") { let n = ""; if (s[i] === "[") { const j = s.indexOf("]", i); n = s.slice(i + 1, j < 0 ? s.length : j); i = j < 0 ? s.length : j + 1; } return (n ? "<sup>" + esc(n) + "</sup>" : "") + '√<span class="tsqrt">' + atom() + "</span>"; }
+      if (TEX_TEXT.has(name)) return '<span class="ttext">' + esc(raw()) + "</span>";
+      if (name === "hat" || name === "bar" || name === "overline" || name === "vec" || name === "tilde" || name === "dot") {
+        const mark = { hat: "\u0302", bar: "\u0304", overline: "\u0305", vec: "\u20d7", tilde: "\u0303", dot: "\u0307" }[name];
+        return atom() + mark;
+      }
+      if (TEX_SKIP.has(name)) { if (name === "begin" || name === "end") raw(); return ""; }
+      if (TEX_WORD.has(name)) return '<span class="ttext">' + name + "</span>\u2009";
+      if (name in TEX_SYM) return TEX_SYM[name];
+      return esc(name);
+    }
+    function one() {
+      const c = s[i];
+      if (c === "\\") return cmd();
+      i++;
+      if (c === "^") return "<sup>" + atom() + "</sup>";
+      if (c === "_") return "<sub>" + atom() + "</sub>";
+      if (c === "&") return "\u2003";
+      if (c === "~") return "\u00a0";
+      if (c === "{") return seq(true);
+      if (c === "}") return "";
+      return /[a-zA-Z]/.test(c) ? "<i>" + c + "</i>" : esc(c);
+    }
+    function seq(group) {
+      let out = "";
+      while (i < s.length) {
+        if (group && s[i] === "}") { i++; return out; }
+        out += one();
+      }
+      return out;
+    }
+    return seq(false);
+  }
+  const mathSpan = (t, block) => '<span class="' + (block ? "tmath block" : "tmath") + '">' + texHTML(t.trim()) + "</span>";
+  // \(..\), and $..$ that looks like math (not "$5 and $10")
+  const INLINE_MATH = /(\\\([\s\S]+?\\\)|\$(?=[^\s$\d])[^$\n]*?[^\s$\\]\$(?![\d\w]))/;
+  // @@tex-end
   // ------------------------------------------------------------------ markdown (everything is escaped first)
-  const inline = (t) => t.split(/(`[^`]+`)/).map((seg) => (/^`[^`]+`$/.test(seg) ? "<code>" + esc(seg.slice(1, -1)) + "</code>" : esc(seg)
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'))).join("");
+  const inlineText = (seg) => esc(seg)
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[^*\w])\*([^*\s][^*]*)\*(?!\w)/g, "$1<em>$2</em>").replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const inline = (t) => t.split(/(`[^`]+`)/).map((seg) => (/^`[^`]+`$/.test(seg) ? "<code>" + esc(seg.slice(1, -1)) + "</code>" :
+    seg.split(INLINE_MATH).map((part, k) => (k % 2 ? mathSpan(part.startsWith("$") ? part.slice(1, -1) : part.slice(2, -2), false) : inlineText(part))).join(""))).join("");
+  const tableCells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, "|"));
+  const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
   const RUNNABLE = { python: "python", py: "python", python3: "python", bash: "bash", sh: "bash", shell: "bash", zsh: "bash", javascript: "node", js: "node", node: "node" };
   const runOut = (r) => r.running ? '<div class="runout running"><span class="spin small"></span> Running…</div>' :
     '<div class="runout ' + (r.rc === 0 ? "ok" : "bad") + '"><div class="runhead"><b>' + (r.rc === 0 ? "✓ ran" : r.failed ? "✗ couldn't run" : "✗ failed (exit " + r.rc + ")") + "</b>" + (r.browser ? ' <span class="faint">in this browser</span>' : "") + (r.secs != null ? ' <span class="faint">' + r.secs + " s</span>" : "") +
@@ -315,16 +394,44 @@
     const flushPara = () => { if (para.length) { out.push("<p>" + inline(para.join(" ")) + "</p>"); para = []; } };
     // an ordered list keeps the model's own numbers ("2." after a blank line is still item 2, not a new "1.")
     const flushList = () => { if (list) { out.push("<" + list.t + (list.start > 1 ? ' start="' + list.start + '"' : "") + ">" + list.items.map((x) => "<li>" + inline(x) + "</li>").join("") + "</" + list.t + ">"); list = null; } };
-    for (const line of src.replace(/\r/g, "").split("\n")) {
+    const lines = src.replace(/\r/g, "").split("\n");
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
       if (inCode) { if (/^\s*```/.test(line)) { out.push(codeBlock(lang, code.join("\n"), mi, bi++)); inCode = false; code = []; } else code.push(line); continue; }
       let m;
       if ((m = line.match(/^\s*```\s*([\w+#.-]*)/))) { flushPara(); flushList(); inCode = true; lang = m[1]; continue; }
-      if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); flushList(); out.push("<h" + (m[1].length + 2) + ">" + inline(m[2]) + "</h" + (m[1].length + 2) + ">"); continue; }
+      // display math: \[ .. \] or $$ .. $$, on one line or several
+      if ((m = line.match(/^\s*(\\\[|\$\$)(.*)$/))) {
+        const close = m[1] === "$$" ? "$$" : "\\]";
+        let body = m[2], end = body.indexOf(close), k = li;
+        while (end < 0 && k + 1 < lines.length) { body += "\n" + lines[++k]; end = body.indexOf(close); }
+        if (end >= 0 || pending) {
+          flushPara(); flushList();
+          const rest = end >= 0 ? body.slice(end + close.length).trim() : "";
+          out.push('<div class="tmath-wrap">' + mathSpan(end >= 0 ? body.slice(0, end) : body, true) + "</div>");
+          if (rest) para.push(rest);
+          li = k; continue;
+        }
+      }
+      // tables: a | row |, then | --- | under it
+      if (/^\s*\|.*\|/.test(line) || (/\|/.test(line) && li + 1 < lines.length && TABLE_SEP.test(lines[li + 1]) && /\|/.test(lines[li + 1]))) {
+        if (li + 1 < lines.length && TABLE_SEP.test(lines[li + 1])) {
+          flushPara(); flushList();
+          const head = tableCells(line), align = tableCells(lines[li + 1]).map((c) => (/^:-+:$/.test(c) ? "center" : /-:$/.test(c) ? "right" : ""));
+          const cell = (tag, c, j) => "<" + tag + (align[j] ? ' style="text-align:' + align[j] + '"' : "") + ">" + inline(c) + "</" + tag + ">";
+          let k = li + 2; const rows = [];
+          while (k < lines.length && /\|/.test(lines[k]) && lines[k].trim()) rows.push(tableCells(lines[k++]));
+          out.push('<div class="mdtable"><table><thead><tr>' + head.map((c, j) => cell("th", c, j)).join("") + "</tr></thead><tbody>" +
+            rows.map((r) => "<tr>" + head.map((_, j) => cell("td", r[j] || "", j)).join("") + "</tr>").join("") + "</tbody></table></div>");
+          li = k - 1; continue;
+        }
+      }
+      if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) { flushPara(); flushList(); const n = Math.min(m[1].length + 2, 6); out.push("<h" + n + ">" + inline(m[2]) + "</h" + n + ">"); continue; }
       if ((m = line.match(/^\s*[-*+]\s+(.*)$/))) { flushPara(); if (!list || list.t !== "ul") { flushList(); list = { t: "ul", items: [] }; } list.items.push(m[1]); continue; }
       if ((m = line.match(/^\s*(\d+)[.)]\s+(.*)$/))) { flushPara(); if (!list || list.t !== "ol") { flushList(); list = { t: "ol", items: [], start: Math.min(+m[1], 1e6) || 1 }; } list.items.push(m[2]); continue; }
       if (list && list.items.length && /^\s{2,}\S/.test(line)) { list.items[list.items.length - 1] += " " + line.trim(); continue; }   // the item goes on
       if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push("<blockquote>" + inline(m[1]) + "</blockquote>"); continue; }
-      if (/^\s*---+\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
+      if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { flushPara(); flushList(); out.push("<hr>"); continue; }
       if (!line.trim()) { flushPara(); flushList(); continue; }
       flushList(); para.push(line.trim());
     }

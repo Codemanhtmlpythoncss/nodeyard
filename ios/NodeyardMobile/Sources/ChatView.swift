@@ -250,11 +250,8 @@ private struct Bubble: View {
                 if message.text.isEmpty && live && message.thinking.isEmpty {
                     TypingDots()
                 } else {
-                    Text(Bubble.markdown(message.text))
-                        .font(.system(size: 16))
-                        .foregroundStyle(message.failed ? Theme.danger : .white)
+                    MarkdownText(text: message.text, color: message.failed ? Theme.danger : .white)
                         .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !live && !message.text.isEmpty && !message.failed {
                     Button { UIPasteboard.general.string = message.text; Haptics.success() } label: {
@@ -265,10 +262,6 @@ private struct Bubble: View {
                 }
             }
         }
-    }
-
-    static func markdown(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
     }
 }
 
