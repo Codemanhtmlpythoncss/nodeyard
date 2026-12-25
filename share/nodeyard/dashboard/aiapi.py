@@ -1743,7 +1743,7 @@ def register(ctx, args):
         try:
             h._json(webtools.research(body.get("query"), demo=bool(getattr(args, "demo", False))))
         except webtools.WebError as e:
-            h._json({"ok": False, "error": str(e)}, 502)
+            h._json({"ok": False, "error": str(e)}, getattr(e, "status", 502))
 
     ctx.post_routes["/api/ai/web"] = web
     ctx.get_routes.update({"/api/ai/targets": targets, "/api/ai/search": search, "/api/ai/files": files, "/api/job": job, "/api/ai/ctxmax": ctxmax, "/api/ai/ollama": ollama,

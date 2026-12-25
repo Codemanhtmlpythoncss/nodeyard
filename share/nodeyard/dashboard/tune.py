@@ -1081,6 +1081,8 @@ def register(ctx, args):
                 if n.get("ready"):
                     threading.Thread(target=t.probe, args=(n["name"],), daemon=True).start()
         else:
+            if node not in {n["name"] for n in t._nodes()}:   # (said here: raised in the thread it only went to the log)
+                raise TuneError("No such node.")
             threading.Thread(target=t.probe, args=(node,), daemon=True).start()
         return t.view()
 

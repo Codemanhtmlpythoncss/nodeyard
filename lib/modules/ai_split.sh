@@ -250,14 +250,23 @@ split_copy_model() {
     dst="$(ny_k8s_name "copy-dst-${run}")"
     ny_step "Copying ${SPLIT_FILE} ($(split_gib "$SPLIT_SIZE") GiB) from ${from} to ${to}"
     kctl --request-timeout=5s create namespace "$SPLIT_HELPER_NS" >/dev/null 2>&1 || true
-    split_copy_cleanup() { kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" delete pod "$src" "$dst" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+    # (a run that is stopped removes them too; the deadline is a backstop: about 2 MB/s plus 15 minutes)
+    SPLIT_COPY_PODS="${src} ${dst}"
+    split_copy_cleanup() {
+        [[ -n "${SPLIT_COPY_PODS:-}" ]] || return 0
+        # shellcheck disable=SC2086 # two pod names
+        kctl --request-timeout=10s -n "$SPLIT_HELPER_NS" delete pod ${SPLIT_COPY_PODS} --ignore-not-found --wait=false >/dev/null 2>&1 || true
+        SPLIT_COPY_PODS=""
+    }
+    NY_EXIT_HOOKS+=("split_copy_cleanup")
+    local deadline=$((SPLIT_SIZE / 2097152 + 900))
     kctl -n "$SPLIT_HELPER_NS" apply -f - >/dev/null <<YAML || ny_die "Couldn't start the copy on ${from}."
 apiVersion: v1
 kind: Pod
 metadata: {name: ${src}, namespace: ${SPLIT_HELPER_NS}, labels: {app.kubernetes.io/managed-by: nodeyard, nodeyard/run: "${run}", nodeyard/copy: src}}
 spec:
   restartPolicy: Never
-  activeDeadlineSeconds: 43200
+  activeDeadlineSeconds: ${deadline}
   nodeSelector: {kubernetes.io/hostname: ${from}}
   tolerations: [{operator: Exists}]
   containers:
@@ -291,7 +300,7 @@ kind: Pod
 metadata: {name: ${dst}, namespace: ${SPLIT_HELPER_NS}, labels: {app.kubernetes.io/managed-by: nodeyard, nodeyard/run: "${run}", nodeyard/copy: dst}}
 spec:
   restartPolicy: Never
-  activeDeadlineSeconds: 43200
+  activeDeadlineSeconds: ${deadline}
   nodeSelector: {kubernetes.io/hostname: ${to}}
   tolerations: [{operator: Exists}]
   securityContext: {runAsUser: 0}

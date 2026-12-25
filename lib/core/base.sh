@@ -146,6 +146,17 @@ ny_mktemp() {
     printf '%s\n' "$t"
 }
 
+# Commands run once when nodeyard exits (also when it is stopped), e.g. to
+# remove helper pods a killed run would otherwise leave behind.
+NY_EXIT_HOOKS=()
+ny_run_exit_hooks() {
+    local h
+    for h in "${NY_EXIT_HOOKS[@]+"${NY_EXIT_HOOKS[@]}"}"; do
+        eval "$h" 2>/dev/null || true
+    done
+    NY_EXIT_HOOKS=()
+}
+
 ny_cleanup_tmp() {
     local t
     for t in "${NY_TMPFILES[@]+"${NY_TMPFILES[@]}"}"; do

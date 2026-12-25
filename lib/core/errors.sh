@@ -85,5 +85,6 @@ ny_on_err() {
 
 ny_on_exit() {
     rm -f "$(ny_died_marker)" 2>/dev/null || true
+    ny_run_exit_hooks
     ny_cleanup_tmp
 }
