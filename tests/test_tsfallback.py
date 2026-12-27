@@ -137,6 +137,34 @@ class FallbackTests(Demo):
         self.assertFalse(d["restarted_server"])
         self.assertIn("answers only over Tailscale", r.stdout + r.stderr)
 
+    def test_a_worker_publishes_with_its_own_kubelet_login(self):
+        # k3s-controller may list nodes, but only the kubelet may write its own.
+        agent = self.root / "var/lib/rancher/k3s/agent"
+        agent.mkdir(parents=True)
+        for name in ("k3scontroller", "kubelet"):
+            (agent / f"{name}.kubeconfig").write_text("")
+        k3s = self.root / "k3s"
+        k3s.write_text(f'#!/bin/sh\necho "$(basename "$KUBECONFIG") $*" >>"{self.log}"\n')
+        k3s.chmod(0o755)
+        script = """
+            ny_cmd() { :; }; ny_cfg_schema_add() { :; }; ny_simulating() { return 1; }
+            ny_path() { printf '%s%s\\n' "$R" "$1"; }
+            NY_STATE="$R/state" NY_K3S_BIN=/k3s K3S_ROLE=agent
+            . "$1"
+            TSFB_SELF=yard-4 TSFB_FRESH=1
+            tsfb_kubectl get nodes
+            tsfb_publish 100.90.0.4 tailscale 0"""
+        r = subprocess.run([BASH, "-euo", "pipefail", "-c", script, "t", str(ROOT / "lib/modules/tsfallback.sh")],
+                           capture_output=True, text=True, env=dict(os.environ, R=str(self.root)), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        read, write = self.log.read_text().splitlines()
+        self.assertTrue(read.startswith("k3scontroller.kubeconfig kubectl "), read)
+        self.assertTrue(write.startswith("kubelet.kubeconfig kubectl "), write)
+        self.assertIn(" patch node yard-4 ", write)
+        self.assertIn('"nodeyard/tailscale-ip":"100.90.0.4","nodeyard/server-path":"tailscale"', write)
+        # 'kubectl patch --subresource=status' reads nodes/status first, which neither may do.
+        self.assertNotIn("subresource", write)
+
     def test_install_on_every_worker(self):
         r = self.nodeyard("--dry-run", "relink-watch", "install", "--all")
         self.assertIn("nodeyard-relink.timer", r.stdout + r.stderr)
