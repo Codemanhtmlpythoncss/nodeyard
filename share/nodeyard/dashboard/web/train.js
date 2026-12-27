@@ -1294,10 +1294,62 @@
       ])}</section>`;
   }
 
+  // ---------- LoRA chat fine-tune: one machine downloads its own base model and datasets ----------
+  const FT = { ov: null, loading: false, starting: false, base: "auto", max: 50000, epochs: 1, name: "", sel: null };
+  async function loadFt() {
+    if (FT.loading) return; FT.loading = true;
+    try {
+      const r = await getJSON("/api/train/finetune");
+      if (r.ok) { FT.ov = r; if (!FT.sel) FT.sel = r.sets.filter((x) => x.default).map((x) => x.id); }
+    } catch (e) { /* signed out */ }
+    FT.loading = false; paint();
+  }
+  const gbs = (x) => (x >= 10 ? Math.round(x) : Math.round(x * 10) / 10) + " GB";
+  function fineTune() {
+    const o = FT.ov;
+    if (!o) return html`<section class="card tr-span2"><h2 class="tr-h">Fine-tune a chat model</h2><div class="empty small"><div class="spin"></div></div></section>`;
+    const p = o.pick, busy = TR.status && TR.status.running, fits = p.fits || [];
+    if (FT.base !== "auto" && !fits.includes(FT.base)) FT.base = "auto";
+    const baseOf = (id) => o.bases.find((b) => b.id === id);
+    const chosen = baseOf(FT.base === "auto" ? p.base : FT.base);
+    const picked = o.sets.filter((x) => FT.sel.includes(x.id));
+    const download = (chosen ? chosen.need_gb : 0) + picked.reduce((t, x) => t + x.gb, 0);
+    const hasSft = picked.some((x) => x.stage === "sft");
+    const stage = (id, title, note) => html`<h3 class="tr-h3 tr-fth">${title}</h3><p class="muted small tr-ftnote">${note}</p>
+      <div class="tr-cat">${o.sets.filter((x) => x.stage === id).map((x) => html`<label class="tr-catitem tr-ftset">
+        <span class="row"><input type="checkbox" data-ft-set="${x.id}" ${FT.sel.includes(x.id) ? "checked" : ""}><b>${x.name}</b></span>
+        <span class="small">${x.what}</span><span class="faint small">${n0(x.rows)} rows, ${gbs(x.gb)}, ${x.licence} licence</span></label>`)}</div>`;
+    const accel = p.device === "cuda" ? (p.gpu || "GPU") + ", " + gbs(p.vram_gb) : p.machine ? "CPU only" : "–";
+    const status = (r) => !r.finished ? html`<span class="small bad-t">Did not finish</span>`
+      : html`<span class="small ${r.stopped_early ? "warn-t" : "good-t"}">${r.stopped_early ? "Stopped early" : "Finished"} ${new Date(r.finished * 1000).toLocaleString()}</span>`;
+    return html`<section class="card tr-span2" id="tr-ft"><h2 class="tr-h">Fine-tune a chat model</h2>
+      <p class="muted small tr-ftlead">Turns an open base model into a chat assistant in two stages: supervised fine-tuning on example conversations, then preference tuning on pairs of better and worse answers. It trains a LoRA adapter on a single machine, which downloads the base model and datasets itself and keeps the finished adapter.</p>
+      <div class="tr-stats">${[["Machine", p.machine || "None available"], ["Accelerator", accel], ["Free disk", p.disk_free_gb == null ? "Unknown" : gbs(p.disk_free_gb)], ["Largest base model", p.base ? baseOf(p.base).name : "None fits"]].map(([a, b]) => html`<div><span>${a}</span><b>${b}</b></div>`)}</div>
+      <div class="tr-adv ${p.machine ? "" : "bad"}">${p.why}</div>
+      <div class="tr-ftform">
+        <label class="small">Base model<select class="input" data-ft="base">
+          <option value="auto" ${FT.base === "auto" ? "selected" : ""}>${p.base ? "Recommended: " + baseOf(p.base).name : "Recommended"}</option>
+          ${o.bases.map((b) => html`<option value="${b.id}" ${FT.base === b.id ? "selected" : ""} ${fits.includes(b.id) ? "" : "disabled"}>${b.name}: ${gbs(b.need_gb)} download, ${b.vram_gb} GB VRAM${fits.includes(b.id) ? "" : " (too large)"}</option>`)}</select></label>
+        <label class="small">Training examples<input class="input" type="number" min="1000" max="2000000" step="1000" data-ft="max" value="${FT.max}"></label>
+        <label class="small">Epochs<input class="input" type="number" min="0.1" max="3" step="0.1" data-ft="epochs" value="${FT.epochs}"></label>
+        <label class="small">Model name<input class="input" data-ft="name" placeholder="chat-date-time" value="${FT.name}" maxlength="60" spellcheck="false"></label></div>
+      <p class="faint small tr-ftnote">Examples are split evenly across the selected conversation sets. Preference tuning uses a quarter as many pairs. 50,000 examples take a few hours on one consumer GPU.</p>
+      ${stage("sft", "Stage 1: Supervised fine-tuning", "Example conversations that teach the model to follow instructions and hold a conversation.")}
+      ${stage("dpo", "Stage 2: Preference tuning (DPO)", "Optional. Pairs of better and worse answers to the same prompt, used to refine response quality.")}
+      <div class="tr-ftgo">
+        <button class="btn primary" data-tr-act="ft-start" ${!p.machine || busy || FT.starting || !picked.length ? "disabled" : ""}>${FT.starting ? "Starting…" : "Start fine-tune"}</button>
+        <span class="small ${p.disk_free_gb != null && download > p.disk_free_gb ? "bad-t" : "faint"}">${busy ? "Another training run is in progress. Start this once it finishes."
+          : !picked.length ? "Select at least one dataset."
+          : p.machine ? (hasSft ? "" : "No conversation set selected: only preference tuning will run. ") + "Downloads about " + gbs(download) + " to " + p.machine + "; cached files are reused on later runs." : ""}</span></div>
+      ${o.runs.length ? html`<h3 class="tr-h3">Previous fine-tunes</h3><div class="tr-files">${o.runs.map((r) => html`<div class="tr-file"><b>${r.name}</b><span class="faint small">${(baseOf(r.base) || {}).name || r.base || ""}${r.machine ? " on " + r.machine : ""}</span><span class="spacer"></span>${status(r)}</div>`)}</div>` : ""}</section>`;
+  }
+
   function dataTab() {
     const ov = TR.ov, c = TR.check;
+    if (!FT.ov) loadFt();
     return html`<div class="grid tr-grid2">
       ${readyMade()}
+      ${fineTune()}
       <section class="card"><h2 class="tr-h">Where to get training data</h2>
         <ul class="tr-list">${DATA_SOURCES.map(([a, b]) => html`<li><b>${a}</b><span>${b}</span></li>`)}</ul>
         <p class="muted small">Only train on text you have the right to use. More is better: under 1 MB the model mostly memorises; 10–500 MB is a good range for this hardware. Clean it: remove headers, navigation text and duplicates.</p></section>
@@ -2106,6 +2158,16 @@ Assistant: game tonight?</pre></div>
       const r = await post("/api/train/start", body);
       if (r) { toast("Training " + r.model); TR.lines = []; TR.since = 0; TR.status = null; TR.model = TR.resume ? TR.model : ""; saveForm(); await loadOverview(); poll(); }
     }
+    else if (a === "ft-start") {
+      if (FT.starting) return;
+      const of = (stage) => FT.sel.filter((id) => FT.ov.sets.some((x) => x.id === id && x.stage === stage));
+      const body = { base: FT.base, sft: of("sft"), dpo: of("dpo"), max_examples: +FT.max || 50000, epochs: +FT.epochs || 1, name: FT.name.trim() || undefined };
+      FT.starting = true; paint();
+      let r;
+      try { r = await post("/api/train/finetune/start", body); } finally { FT.starting = false; }
+      if (r) { toast("Started fine-tune " + r.model + " on " + r.machine + "."); FT.name = ""; TR.lines = []; TR.since = 0; TR.status = null; TR.tab = "train"; store.set("train.tab", "train"); await loadOverview(); loadFt(); poll(); }
+      else paint();
+    }
     else if (a === "stop") { if (await post("/api/train/stop", {})) toast("Stopping: it saves after the current step."); }
     else if (a === "pause") { if (await post("/api/train/pause", {})) { toast("Pausing: it saves the exact state after the current step."); poll(); } }
     else if (a === "fix-cluster") {
@@ -2217,6 +2279,12 @@ Assistant: game tonight?</pre></div>
     else if (d.trAct === "mp-names") { TR.mp.names = t.checked; paint(); }
     else if (d.trAct === "chat-model") { TR.chat.model = t.value; TR.chat.history = []; paint(); }
     else if (d.trIn === "ce.target") { L.ce.target = +t.value; paint(); }
+  });
+  document.addEventListener("change", (e) => {
+    if (S.view !== "train" || !e.target.closest || !e.target.closest("#tr-ft")) return;
+    const t = e.target;
+    if (t.dataset.ftSet) { FT.sel = t.checked ? FT.sel.concat(t.dataset.ftSet) : FT.sel.filter((x) => x !== t.dataset.ftSet); paint(); return; }
+    if (t.dataset.ft) { FT[t.dataset.ft] = t.value; if (t.dataset.ft === "base") paint(); }
   });
   document.addEventListener("dragover", (e) => { if (S.view === "train" && e.target.closest && e.target.closest(".tr-drop")) e.preventDefault(); });
   document.addEventListener("drop", (e) => { const z = S.view === "train" && e.target.closest && e.target.closest(".tr-drop"); if (z) { e.preventDefault(); uploadFiles(Array.from(e.dataTransfer.files || [])); } });

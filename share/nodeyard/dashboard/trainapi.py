@@ -1494,7 +1494,9 @@ class Trainer:
         code = 1
         self.pool.busy.update(job["machines"])
         try:
-            if job["mode"] == "single":
+            if job["mode"] == "finetune":
+                code = self._run_finetune(job, say, reattach)
+            elif job["mode"] == "single":
                 code = self._run_single(job, say, reattach)
             elif job["mode"] == "race":
                 code = self._run_race(job, say, reattach)
@@ -1663,6 +1665,159 @@ class Trainer:
             say("Model copied back to the dashboard.")
         self._note_paused(r, job, say)
         self._remember_speed(name, seen)
+        return code
+
+    # -- LoRA chat fine-tune: one machine, which downloads its own base model and datasets
+    @staticmethod
+    def finetune_pick(machines):
+        """The one machine a fine-tune runs on, the base models that fit it, and the biggest of those.
+
+        A GPU beats any CPU (more VRAM first); among CPUs the fastest. No sharing: the whole run, its downloads
+        included, stays on that machine."""
+        ft = _jobs_module("finetune_lora")
+        usable = [m for m in machines if m["usable"] and not m.get("variant")]
+        if not usable:
+            why = "; ".join("%s: %s" % (m["name"], m["reason"]) for m in machines if not m["usable"]) or "no machines found"
+            return {"machine": None, "device": "cpu", "gpu": "", "vram_gb": 0, "base": None, "fits": [], "disk_free_gb": None,
+                    "why": "No machine can train right now (%s)." % why}
+        best = max(usable, key=lambda m: (m["device"] == "cuda", (m.get("gpu") or {}).get("vram") or 0, m["speed"]))
+        node = best.get("_node") or {}
+        disk = ((node.get("disk_total") or 0) - (node.get("disk_used") or 0)) / 1e9 if node.get("disk_total") else None
+        small = min(ft.BASES.values(), key=lambda b: b["vram_gb"])
+        if best["device"] == "cuda":
+            vram = ((best.get("gpu") or {}).get("vram") or 0) / 1024 ** 3
+            fits = [k for k, b in ft.BASES.items() if b["vram_gb"] <= vram]
+            why = "%s has the most capable GPU (%s, %.0f GB VRAM)." % (best["name"], best["gpu"]["name"], vram) if fits else \
+                ("No machine can fine-tune right now. The best GPU, on %s, has %.0f GB of VRAM; the smallest base model "
+                 "needs %.0f GB." % (best["name"], vram, small["vram_gb"]))
+        else:
+            vram = 0
+            ram = (best.get("ram_free") or 0) / 1024 ** 3
+            cpu_need = lambda b: b["disk_gb"] * 4 + 2   # noqa: E731 - fp32 weights + grads + optimiser on a CPU
+            fits = [k for k, b in ft.BASES.items() if cpu_need(b) <= ram][:1]
+            why = ("No GPU is available, so %s (the fastest CPU) will train. Training on a CPU is slow: use the smallest "
+                   "base model and a few thousand examples." % best["name"]) if fits else \
+                ("No machine can fine-tune right now. The fastest, %s, has no GPU and %.1f GB of free memory; the smallest "
+                 "base model needs about %.0f GB." % (best["name"], ram, cpu_need(small)))
+        auto = fits[-1] if fits else None
+        return {"machine": best["name"] if auto else None, "device": best["device"], "gpu": (best.get("gpu") or {}).get("name") or "",
+                "vram_gb": round(vram, 1), "base": auto, "fits": fits, "disk_free_gb": round(disk, 1) if disk is not None else None,
+                "why": why}
+
+    def finetune_overview(self, q=None):
+        ft = _jobs_module("finetune_lora")
+        sets = [{"id": k, **{x: v[x] for x in ("name", "stage", "rows", "gb", "licence", "what", "default")}} for k, v in ft.SETS.items()]
+        bases = [{"id": k, "name": b["name"], "params": b["params"], "need_gb": b["disk_gb"], "vram_gb": b["vram_gb"]} for k, b in ft.BASES.items()]
+        runs = []
+        for name in sorted(os.listdir(self.models_dir)):
+            info = self._load_finetune_info(name)
+            if info:
+                runs.append({"name": name, "base": info.get("base"), "machine": info.get("machine"), "adapter": bool(info.get("finished")),
+                             "finished": info.get("finished"), "stopped_early": info.get("stopped_early")})
+        return {"sets": sets, "bases": bases, "pick": self.finetune_pick(self.machines()), "runs": runs}
+
+    def _load_finetune_info(self, name):
+        try:
+            with open(os.path.join(self.models_dir, name, "finetune.json"), "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def finetune_start(self, body):
+        ft = _jobs_module("finetune_lora")
+        with self.lock:
+            if self.running():
+                raise TrainError("A model is already training. Stop it first.", 409)
+            name = body.get("name") or time.strftime("chat-%Y%m%d-%H%M%S")
+            mdir = self._model_dir(name)
+            if os.path.exists(mdir):
+                raise TrainError("A model named %s already exists. Choose another name." % name, 409)
+            sft = [i for i in (body.get("sft") or []) if i in ft.SETS and ft.SETS[i]["stage"] == "sft"]
+            dpo = [i for i in (body.get("dpo") or []) if i in ft.SETS and ft.SETS[i]["stage"] == "dpo"]
+            if not sft and not dpo:
+                raise TrainError("Select at least one dataset.")
+            try:
+                limit = int(body.get("max_examples") or 50000)
+                epochs = float(body.get("epochs") or 1)
+            except (TypeError, ValueError):
+                raise TrainError("Training examples and epochs must be numbers.")
+            if not (1000 <= limit <= 2_000_000):
+                raise TrainError("Training examples must be between 1,000 and 2,000,000.")
+            if not (0.1 <= epochs <= 3):
+                raise TrainError("Epochs must be between 0.1 and 3.")
+            want = body.get("base") or "auto"
+            if want != "auto" and want not in ft.BASES:
+                raise TrainError("Unknown base model.")
+            pick = self.finetune_pick(self.machines())
+            if not pick["machine"]:
+                raise TrainError(pick["why"], 409)
+            base = pick["base"] if want == "auto" else want
+            if base not in pick["fits"]:
+                where = "%s (%s, %.0f GB VRAM)" % (pick["machine"], pick["gpu"], pick["vram_gb"]) if pick["device"] == "cuda" \
+                    else "%s's CPU" % pick["machine"]
+                raise TrainError("%s is too large to train on %s. The largest that fits is %s." % (
+                    ft.BASES[base]["name"], where, ft.BASES[pick["base"]]["name"]), 409)
+            need = ft.disk_needed(base, sft + dpo)
+            if pick["disk_free_gb"] is not None and pick["disk_free_gb"] < need:
+                raise TrainError("%s has %.0f GB of free disk; this run needs about %.0f GB. Select fewer datasets or a "
+                                 "smaller base model, or free up space." % (pick["machine"], pick["disk_free_gb"], need), 409)
+            options = ["--base", base, "--sft", ",".join(sft), "--dpo", ",".join(dpo),
+                       "--max-examples", str(limit), "--epochs", repr(epochs)]
+            log_path = os.path.join(self.logs_dir, "%s-%d.log" % (name, int(time.time())))
+            open(log_path, "a").close()
+            self.job = {"model": name, "log": log_path, "started": time.time(), "resume": False, "data": [], "settings": {},
+                        "ended": None, "code": None, "machines": [pick["machine"]], "lead": pick["machine"], "mode": "finetune",
+                        "options": options, "base": base, "sft": sft, "dpo": dpo, "steps": 0, "base_steps": 0, "quality": None,
+                        "round": 0, "rounds": 0, "phase": "starting", "stop": False, "wjob": None}
+            os.makedirs(mdir, exist_ok=True)
+            self._save_job()
+            self.thread = threading.Thread(target=self._orchestrate, daemon=True)
+            self.thread.start()
+            self._prune_logs()
+            return {"model": name, "machine": pick["machine"], "base": base}
+
+    def _run_finetune(self, job, say, reattach):
+        try:
+            return self._run_finetune_on(job, say, reattach)
+        finally:
+            self._finetune_stub(job)
+
+    def _finetune_stub(self, job):
+        """A run that failed before the worker wrote its summary still gets one, so it is listed and can be deleted."""
+        path = os.path.join(self._model_dir(job["model"]), "finetune.json")
+        if os.path.exists(path):
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"kind": "finetune", "base": job.get("base"), "sft": job.get("sft") or [],
+                           "dpo": job.get("dpo") or [], "machine": job.get("lead"),
+                           "started": job.get("started")}, f)
+        except OSError:
+            pass
+
+    def _run_finetune_on(self, job, say, reattach):
+        model, name = job["model"], job["lead"]
+        r = self._remote(name, say)
+        if not (reattach and job.get("wjob")):
+            if job["stop"]:
+                return 0
+            say("Fine-tuning on %s. The base model and datasets download directly to that machine." % name)
+            wj = r.call("POST", "/finetune", {"model": model, "options": job["options"]})
+            job.update(wjob={"name": name, "id": wj["id"], "offset": 0}, phase="training")
+            with self.lock:
+                self._save_job()
+        else:
+            say("Dashboard restarted; reconnected to the fine-tune on %s." % name)
+        code = self._tail(r, job["wjob"], say)
+        job["phase"] = "saving"
+        mdir = self._model_dir(model)
+        have = r.ls("models/" + model)
+        if "finetune.json" in have:   # only the small summary comes back; the adapter stays on the machine that made it
+            r.get_file("models/%s/finetune.json" % model, os.path.join(mdir, "finetune.json"), have["finetune.json"]["version"])
+            info = self._load_finetune_info(model) or {}
+            info["machine"] = name
+            with open(os.path.join(mdir, "finetune.json"), "w", encoding="utf-8") as f:
+                json.dump(info, f)
         return code
 
     def _note_paused(self, r, job, say):
@@ -2298,6 +2453,7 @@ def register(ctx, args):
         "/api/train/settings/spec": wrap(lambda q: {"spec": trainsettings.spec()}),
         "/api/train/weights": wrap(t.weights),
         "/api/train/datasets": wrap(lambda q: {"catalog": t.fetcher.catalog()}),
+        "/api/train/finetune": wrap(t.finetune_overview),
         "/api/train/speakers": wrap(lambda q: t.speakers((q.get("name") or [""])[0])),
         "/api/train/samples": wrap(lambda q: t.samples([n for n in (q.get("data") or [""])[0].split("|") if n],
                                                       max(1, min(100, int((q.get("count") or ["20"])[0] or 20))),
@@ -2309,6 +2465,7 @@ def register(ctx, args):
         "/api/train/data/delete": wrap(t.delete_data),
         "/api/train/model/delete": wrap(t.delete_model),
         "/api/train/start": wrap(t.start),
+        "/api/train/finetune/start": wrap(t.finetune_start),
         "/api/train/autosetup": wrap(t.autosetup),
         "/api/train/stop": wrap(t.stop),
         "/api/train/pause": wrap(t.pause),
