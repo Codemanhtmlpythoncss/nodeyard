@@ -128,3 +128,4 @@ yum *	0
 zypper *	0
 pacman *	0
 apk *	0
+ethtool *	0

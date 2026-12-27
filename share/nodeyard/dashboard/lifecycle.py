@@ -397,11 +397,14 @@ class Lifecycle:
                 warm_ping()
             except Exception as e:  # noqa: BLE001 -- keep-warm is best-effort, never fatal
                 error = str(e)[:200]
+                explain = getattr(self.backend, "explain_failure", None)
+                why = explain("split") if explain else ""
+                error += ". " + why[:500] if why else ""
             with self.lock:
                 self.warm_inflight = False
                 self.warm_error = error    # last_warm_at was set at dispatch, so pings stay spaced
             if error:
-                self._event("warm", "Keep-warm ping failed: %s." % error, ok=False)
+                self._event("warm", "Keep-warm ping failed: %s." % error.rstrip("."), ok=False)
 
         threading.Thread(target=run_ping, name="nodeyard-keep-warm", daemon=True).start()
 
@@ -715,6 +718,7 @@ class Lifecycle:
                      "idle_for": int(idle) if idle is not None else None, "last_used": s["last_used"],
                      "unload_in": max(0, int(settings["idle_seconds"] - idle)) if eligible and idle is not None else None,
                      "eligible": eligible, "error": s["error"], "retry_at": s["retry_at"] or None, "activity_error": s["observe_error"],
+                     "warm_error": self.warm_error,
                      "activity_source": "llama.cpp /slots" if s["observed_at"] else "", "unload_job": s["unload_job"],
                      "reload_state": reload_state, "reload_in": max(0, int(s["reload_due_at"] - now)) if split_auto_reload and s["reload_due_at"] is not None else None,
                      "reload_last_at": s["reload_last_at"], "reload_error": s["reload_error"],

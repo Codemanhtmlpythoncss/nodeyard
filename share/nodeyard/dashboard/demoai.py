@@ -7,6 +7,7 @@ import threading
 import time
 
 import aiapi
+import modelpath
 
 GiB = 1024 ** 3
 
@@ -115,7 +116,51 @@ class FakeConn:
         pass
 
 
+class DemoPath(modelpath.Checker):
+    """The real check on a pretend network, which is broken for two minutes after a chat that couldn't get through."""
+    def __init__(self, ctx, backend):
+        super().__init__(ctx)
+        self.backend, self.sums = backend, 0
+
+    def broken(self):
+        return time.time() < self.backend.cut_off_until
+
+    def probe(self):
+        return self
+
+    def tcp(self, host, port, timeout):
+        return {"ok": False, "why": "timed out"} if self.broken() and port != modelpath.KUBELET_PORT else {"ok": True, "ms": 1}
+
+    def health(self, host, port, path, timeout):
+        return {"why": "timed out"} if self.broken() else {"status": 200, "ms": 4}
+
+    def ping(self, host, timeout):
+        return True
+
+    def offload(self):
+        return "on" if self.broken() else "off"
+
+    def bad_sums(self):
+        self.sums += 3 if self.broken() else 0
+        return self.sums
+
+    def is_local(self, ip):
+        return False
+
+    def busy(self):
+        return self.backend.split_slots()["processing"]
+
+    def _remote(self, node, script):
+        time.sleep(1)
+        return "health ok\nbad_sums %d\nend\n" % (8 if self.broken() else 0)
+
+    def _logs(self, ns, pod):
+        return "srv  update_slots: all slots are idle\nsrv  log_server_r: request: GET /health 10.42.0.1 200\n"
+
+
 class DemoAI:
+    cut_off_until = 0.0
+
     def __init__(self, store):
         self.store = store
         self.hf = DemoHF()
@@ -139,12 +184,24 @@ class DemoAI:
         return {"targets": out, "can_run": True, "busy": busy["id"] if busy else None, "has_key": True,
                 "recent": [{"id": j, "title": self.jobs[j]["title"], "status": self.jobs[j]["status"], "started": self.jobs[j]["started"]} for j in reversed(self.order)]}
 
+    def cut_off(self, text):
+        """Say "can't be reached" in the demo to see a chat that can't get through."""
+        if re.search(r"\bcan.?t be reached\b", text, re.I):
+            self.cut_off_until = time.time() + 120
+            return True
+        return False
+
+    def explain_failure(self, target="split"):
+        return self.path.explain(target)
+
     def open_chat(self, target, payload, on_conn=None):
         if target != "split" and not target.startswith("ollama:"):
             raise aiapi.AIError("Unknown model.", 404)
         last = next((m["content"] for m in reversed(payload["messages"]) if m["role"] == "user"), "")
         # (an attached file is sent as a <file> block after the question: answer the question)
         last = last.split("<file ", 1)[0] or last
+        if self.cut_off(last):
+            raise aiapi.AIError("Couldn't reach the model: timed out. " + self.path.explain(target), 502)
         # say "drop out" in the demo to see what happens when the model's machine drops out half way
         stream = FakeStream(pick_answer(last), cut_after=30 if re.search(r"\bdrop(?:s|ped)? out\b", last, re.I) else None)
         self.streams = [st for st in getattr(self, "streams", []) if not st.done][-8:] + [stream]

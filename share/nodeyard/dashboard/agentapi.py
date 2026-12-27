@@ -18,6 +18,8 @@ import aisearch
 import turns
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# How yardcode's errors start when the model can't be reached (its client.py); web/ai.js knows them too
+CUT_OFF = ("Can't reach the model API", "The model API stopped answering", "The connection to the model broke")
 
 PLUGINS = [
     # id, label, what it does, tools, uses the connected computer
@@ -253,7 +255,7 @@ class Agents:
                 if len([p for p in self.procs.values() if p.alive]) >= MAX_PROCS:
                     raise AgentError("%d AI helpers are busy already. Close a chat or wait." % MAX_PROCS, 429)
                 if self.demo:
-                    pr = DemoProc(owner, sig)
+                    pr = DemoProc(owner, sig, self.ctx.ai.cut_off)
                 else:
                     if not self.bin:
                         raise AgentError("yardcode isn't installed next to nodeyard on this server.", 501)
@@ -387,6 +389,8 @@ class Agents:
                     # auto-accept: say yes here, and show the page what went ahead instead of asking
                     pr.send({"type": "permission_reply", "id": str(ev["id"]), "decision": "allow", "scope": "once", "feedback": ""})
                     ev = {"type": "auto_allowed", "tool": ev.get("tool", ""), "summary": ev.get("summary") or ev.get("command") or "", "reason": ev.get("reason", "")}
+                if ev.get("type") == "error" and str(ev.get("text") or "").startswith(CUT_OFF):
+                    ev = dict(ev, text=(ev["text"] + " " + self.ctx.ai.explain_failure(target)).strip())
                 turn.push(ev)
                 if ev.get("type") == "exit":
                     result, detail = "error", "the AI's helper process ended"
@@ -491,8 +495,8 @@ class Agents:
 class DemoProc:
     """A pretend agent for the demo and the tests: it searches, asks permission for code, and answers. Nothing leaves this computer."""
 
-    def __init__(self, owner, signature):
-        self.owner, self.signature = owner, signature
+    def __init__(self, owner, signature, cut_off=None):
+        self.owner, self.signature, self.cut_off = owner, signature, cut_off
         self.q = queue.Queue()
         self.busy = False
         self.last = time.time()
@@ -522,6 +526,10 @@ class DemoProc:
 
     def _turn(self, text):
         e = self.emit
+        if self.cut_off and self.cut_off(text):
+            e(type="error", text="Can't reach the model API at 10.42.2.76:8080 (timed out).")
+            e(type="done", text="")
+            return
         if "web" in plugins_in(self.signature):
             e(type="text", delta="I'll look that up. ")
             e(type="text_end")
