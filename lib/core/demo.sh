@@ -14,7 +14,7 @@
 NY_DEMO_SHIMS=(curl timeout ip systemctl nmcli netplan kubectl k3s uname hostname findmnt lsblk swapon lsmod modprobe sysctl
     iptables nft ufw firewall-cmd ss journalctl ping nproc systemd-detect-virt lspci nvidia-smi
     ssh scp ssh-keyscan ssh-keygen rc-service timedatectl chronyc tailscale snap docker getent
-    apt-get dnf yum zypper pacman apk flock networkctl)
+    apt-get dnf yum zypper pacman apk flock networkctl ethtool)
 
 ny_demo_dir() {
     printf '%s\n' "${NODEYARD_DEMO_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/nodeyard-demo}"

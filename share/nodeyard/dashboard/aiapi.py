@@ -23,6 +23,7 @@ import urllib.parse
 
 import aisearch
 import ctxmax
+import modelpath
 import turns
 
 UA = "nodeyard-dashboard"
@@ -869,7 +870,11 @@ class Live:
         except AIError as e:
             return {"state": "broken", "detail": str(e)}
         except (OSError, http.client.HTTPException) as e:
-            return {"state": "broken", "detail": "It didn't answer a one-word test (%s)." % (getattr(e, "strerror", None) or e)}
+            detail = "It didn't answer a one-word test (%s)." % (getattr(e, "strerror", None) or e)
+            seen = modelpath.quietly(self.path.check, "split", default={}) if self.path else {}
+            if seen.get("cause") in modelpath.WAY_CAUSES:      # reloading it takes minutes and can't mend the way to it
+                return {"state": "unreachable", "detail": detail + " " + modelpath.sentence(seen)}
+            return {"state": "broken", "detail": detail}
         if resp.status != 200:
             return {"state": "broken", "detail": "It answered a one-word test with HTTP %d." % resp.status}
         try:
@@ -905,6 +910,12 @@ class Live:
         decoded = sum(int(((s.get("next_token") or {}) if isinstance(s.get("next_token"), dict) else {}).get("n_decoded") or 0) for s in busy)
         n_ctx = max([int(s.get("n_ctx") or 0) for s in slots if isinstance(s, dict)] or [0])
         return {"processing": bool(busy), "task": max(tasks) if tasks else None, "decoded": decoded, "n_ctx": n_ctx}
+
+    path = None        # the check that says why the model can't be reached (modelpath.Checker), set by register()
+
+    def explain_failure(self, target="split"):
+        """One line on why a request to the model just failed; "" when that can't be told."""
+        return self.path.explain(target) if self.path else ""
 
     def warm_ping(self):
         """Keep the loaded split model hot: a one-token decode so its weights stay
@@ -1246,7 +1257,8 @@ class Live:
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
             conn.close()
-            raise AIError("Couldn't reach the model: %s" % (getattr(e, "strerror", None) or e), 502)
+            why = "" if getattr(conn, "nodeyard_stopped", False) else self.explain_failure(target)
+            raise AIError("Couldn't reach the model: %s%s" % (getattr(e, "strerror", None) or e, ". " + why if why else ""), 502)
         if resp.status >= 400:
             raw = resp.read(4096)
             conn.close()
@@ -1523,8 +1535,10 @@ def register(ctx, args):
     if getattr(args, "demo", False):
         import demoai
         backend = demoai.DemoAI(ctx.store)
+        backend.path = demoai.DemoPath(ctx, backend)
     else:
         backend = Live(ctx.store, getattr(args, "ai_key_file", ""), getattr(args, "nodeyard_bin", ""), getattr(args, "state_dir", ""))
+        backend.path = modelpath.Checker(ctx, getattr(args, "kubeconfig", ""), getattr(backend, "split_slots", None))
     ctx.ai = backend
 
     def fail(h, e):
@@ -1777,6 +1791,15 @@ def register(ctx, args):
             h._json(dict(act["data"], ok=True, time=now))
 
     ctx.get_routes["/api/ai/activity"] = activity
+
+    def diagnose(h, body):
+        """Why can't the model be reached? (A POST: the deep check starts a short helper pod on the model's machine.)"""
+        try:
+            h._json({"ok": True, "result": backend.path.check(str(body.get("target") or "split")[:300], deep=body.get("deep") is True)})
+        except RuntimeError as e:      # one deep check at a time
+            h._json({"ok": False, "error": str(e)}, 409)
+
+    ctx.post_routes["/api/ai/diagnose"] = diagnose
     ctx.post_routes.update({"/api/ai/chat": chat, "/api/ai/stop": stop, "/api/run": run, "/api/job/cancel": cancel_job,
                             "/api/ai/ollama-load": ollama_load, "/api/ai/reveal-key": reveal})
     ctx.post_limits["/api/ai/chat"] = MAX_CHAT_BODY_BYTES
