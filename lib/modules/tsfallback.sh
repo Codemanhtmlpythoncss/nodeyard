@@ -110,11 +110,13 @@ tsfb_ca() {
 
 # --- the other machines ------------------------------------------------------
 
-# tsfb_kubectl ARGS... -- kubectl as a server's admin, or as a worker's k3s.
+# tsfb_kubectl ARGS... -- kubectl as a server's admin, or as a worker's k3s,
+# which may list every node. With TSFB_AS=kubelet: as a worker's kubelet, which
+# may only see and change its own node.
 tsfb_kubectl() {
     if [[ "$K3S_ROLE" == agent ]]; then
         local kc
-        kc="$(ny_path /var/lib/rancher/k3s/agent/k3scontroller.kubeconfig)"
+        kc="$(ny_path "/var/lib/rancher/k3s/agent/${TSFB_AS:-k3scontroller}.kubeconfig")"
         [[ -r "$kc" ]] || ny_simulating || return 1
         KUBECONFIG="$kc" "$(ny_path "$NY_K3S_BIN")" kubectl --request-timeout=8s "$@"
     else
@@ -538,7 +540,7 @@ tsfb_publish() {
         ny_plan_add publish "Publish on node ${TSFB_SELF}: Tailscale address $1, server reached over $2"
         return 0
     fi
-    if tsfb_kubectl patch node "$TSFB_SELF" --subresource=status --type=merge -p "$patch" >/dev/null 2>&1; then
+    if TSFB_AS=kubelet tsfb_kubectl patch node "$TSFB_SELF" --type=merge -p "$patch" >/dev/null 2>&1; then
         tsfb_nodes_changed
     fi
     return 0
