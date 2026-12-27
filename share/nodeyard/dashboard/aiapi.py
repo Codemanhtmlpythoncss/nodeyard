@@ -22,6 +22,7 @@ import time
 import urllib.parse
 
 import aisearch
+import ctxmax
 import turns
 
 UA = "nodeyard-dashboard"
@@ -171,6 +172,8 @@ def clean_chat_messages(messages, allow_custom_tools=False):
 
 # The Tuning page's saved per-node settings (--threads/--reserve), added to every split model run it starts.
 EXTRA_SPLIT_ARGS = lambda: []  # noqa: E731
+# Environment hints a dry-run plan may be given (ai_split.sh reads them): where a downloaded file already is.
+JOB_ENV_HINTS = {"NODEYARD_SPLIT_LOCAL_AT"}
 
 
 def chat_payload_for_target(target, payload):
@@ -438,12 +441,13 @@ class Jobs:
         self.lock = threading.Lock()
         self.jobs = {}
         self.order = []
+        self.env = {}   # added to every command's environment (where model headers are kept)
 
     def running(self):
         with self.lock:
             return next((j for j in self.jobs.values() if j["status"] == "running" and j["exclusive"]), None)
 
-    def start(self, title, argv, exclusive=True, outside=False, stdin=None, on_done=None):
+    def start(self, title, argv, exclusive=True, outside=False, stdin=None, on_done=None, env=None):
         if not self.bin or not os.access(self.bin, os.X_OK):
             raise AIError("This dashboard can't run nodeyard commands (nodeyard wasn't found).", 501)
         with self.lock:
@@ -458,7 +462,7 @@ class Jobs:
             jid = secrets.token_hex(6)
             job = {"id": jid, "title": title, "status": "running", "rc": None, "lines": [], "started": time.time(),
                    "cmd": "nodeyard " + " ".join(argv), "exclusive": exclusive, "outside": outside, "stdin": stdin,
-                   "on_done": on_done, "process": None, "cancel_requested": False}
+                   "on_done": on_done, "process": None, "cancel_requested": False, "env": dict(env or {})}
             self.jobs[jid] = job
             self.order.append(jid)
             # forget old finished tasks, never running ones
@@ -478,6 +482,8 @@ class Jobs:
 
     def _run(self, job, argv):
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "NODEYARD_COLOR": "never"}
+        env.update(self.env)
+        env.update(job.get("env") or {})
         try:
             cmd = [self.bin, "--no-color"] + argv
             if job.get("outside"):
@@ -791,6 +797,9 @@ class Live:
         self.ai_key_file = ai_key_file or ""
         self.state_dir = state_dir or "/var/lib/nodeyard/dashboard"
         self.jobs = Jobs(nodeyard_bin)
+        # A model's GGUF header (its shape, for sizing the context) is read once and kept here: /tmp is private
+        # to the dashboard's service and emptied on every restart.
+        self.jobs.env["NODEYARD_SPLIT_HEADER_DIR"] = os.path.join(self.state_dir, "gguf-headers")
         self.hf = HuggingFace()
         self.ollama_pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="nodeyard-ollama")
         self.tags_cache = {}
@@ -1252,8 +1261,9 @@ class Live:
 
     # -- running models ----------------------------------------------------------
 
-    def run(self, action, p):
+    def run(self, action, p, env=None):
         st = self._state()
+        env = {k: str(v) for k, v in (env or {}).items() if k in JOB_ENV_HINTS and action == "plan"}
         key_path = ""
         if action in ("deploy", "switch", "test"):
             key_path = self.ensure_key_file()
@@ -1267,9 +1277,24 @@ class Live:
         if action == "ollama-rm" and self.lifecycle:
             name = str(p.get("name") or "")
             on_done = lambda job: [self.lifecycle.set_pinned(pod, name, False) for pod, model in self.lifecycle.pinned() if model == name]  # noqa: E731
-        return self.jobs.start(title, argv, exclusive=exclusive, outside=action in OUTSIDE_ACTIONS, stdin=stdin, on_done=on_done)
+        return self.jobs.start(title, argv, exclusive=exclusive, outside=action in OUTSIDE_ACTIONS, stdin=stdin, on_done=on_done, env=env)
 
     # -- what is on each node's disk ------------------------------------------------
+
+    def model_location(self, file):
+        """(node, bytes) of the biggest copy of a model file in the last disk inventory, or None. Never scans:
+        it only spares the "Max for RAM" check a scan of every disk (that check is a dry run)."""
+        with self.models_lock:
+            cache = self.models_cache
+            if not cache or file in self.models_deleted:
+                return None
+            best = None
+            for n in cache[1].get("nodes") or []:
+                for it in n.get("items") or []:
+                    if it.get("kind") == "model" and it.get("name") == file and isinstance(it.get("bytes"), int) and it["bytes"] > 0:
+                        if NODE_RE.match(str(n.get("node") or "")) and (best is None or it["bytes"] > best[1]):
+                            best = (n["node"], it["bytes"])
+            return best
 
     def _split_loading(self):
         """True while the split model is loading into memory (loaded, not yet ready)."""
@@ -1469,18 +1494,7 @@ class Live:
 
 
 
-CTXMAX_TTL = 120     # seconds a "Max for RAM" answer is reused
-CTXMAX_WAIT = 90     # seconds to wait for its dry-run plan
-
-
-def parse_ctxmax(text):
-    """{"ctx": N, "max": M} from a --ctx max plan's output, or None."""
-    m = re.search(r"Context: (\d+) tokens", text) or re.search(r"Context set to (\d+) tokens", text)
-    if not m:
-        return None
-    ctx = int(m.group(1))
-    top = re.search(r"could hold up to (\d+)", text)
-    return {"ctx": ctx, "max": max(ctx, int(top.group(1))) if top else ctx}
+parse_ctxmax = ctxmax.parse   # {"ctx": N, "max": M} from a --ctx max plan's output, or None
 
 
 def split_now(backend):
@@ -1488,6 +1502,12 @@ def split_now(backend):
         return ((backend.store.snapshot()["state"] or {}).get("ai") or {}).get("split") or {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+def split_loaded_model(backend):
+    """The split model's file while it holds memory (loaded), else ""."""
+    sp = split_now(backend)
+    return str(sp.get("model") or "") if sp.get("loaded") else ""
 
 CUTS_ANSWER = ("switch", "deploy", "split-unload")   # model changes that stop the running split model
 
@@ -1567,13 +1587,19 @@ def register(ctx, args):
             return h._json({"ok": False, "error": "No such task."}, 404)
         h._json(dict(v, ok=True))
 
-    # "Max for RAM" in the Run/Switch dialog: the context a --ctx max load would really get. A dry-run plan
-    # (the same sizing the load does), read off its output. Cached a couple of minutes per choice.
-    ctxmax_cache = {}
+    # "Max for RAM" in the Run/Switch dialog: the context a --ctx max load would really get, from a dry-run plan
+    # (the same sizing the load does) run in the background. An ask returns at once with the answer, a quick
+    # estimate while the plan works it out, or "pending": never a made-up number (ctxmax.py).
+    sizer = ctxmax.CtxMax(backend, os.path.join(backend.state_dir, "ctxmax.json") if getattr(backend, "state_dir", "") else "",
+                          extra_key=lambda: EXTRA_SPLIT_ARGS(), loaded_model=lambda: split_loaded_model(backend))
 
-    def ctxmax(h, q):
+    def ctxmax_route(h, q):
         one = lambda k: str((q.get(k) or [""])[0])  # noqa: E731
         p = {"file": one("file"), "ctx": "max", "kv_cache": one("kv") or "f16"}
+        if not p["file"]:
+            return h._json({"ok": False, "error": "Which model? (file)"}, 400)
+        if p["kv_cache"] not in ("f16", "q8_0", "q4_0"):
+            return h._json({"ok": False, "error": "The KV cache must be f16, q8_0 or q4_0."}, 400)
         if one("local") == "1":
             p["local"] = True
         else:
@@ -1581,36 +1607,13 @@ def register(ctx, args):
         chosen = [n for n in one("nodes").split(",") if n]
         if chosen:
             p["nodes"] = chosen
-        key = json.dumps(p, sort_keys=True)
-        hit = ctxmax_cache.get(key)
-        if hit and time.time() - hit[0] < CTXMAX_TTL:
-            return h._json(dict(hit[1], ok=True))
         try:
-            jid = backend.run("plan", p)
-        except AIError as e:
-            return fail(h, e)
-        lines, since, status, end = [], 0, "running", time.time() + CTXMAX_WAIT
-        while time.time() < end:
-            v = backend.job(jid, since) or {}
-            lines += [x if isinstance(x, str) else str((x or {}).get("text", "")) for x in v.get("lines") or []]
-            since, status = v.get("next", since), v.get("status") or "failed"
-            if status != "running":
-                break
-            time.sleep(1)
-        if status == "running":
-            try:
-                backend.cancel_job(jid)
-            except AIError:
-                pass
-            return h._json({"ok": False, "error": "Working out the max took too long. The model still sizes it when it loads."})
-        out = parse_ctxmax("\n".join(lines))
-        if not out:
-            last = next((ln.strip() for ln in reversed(lines) if ln.strip()), "")
-            return h._json({"ok": False, "error": "Couldn't work out the max%s" % (": " + last[:200] if last else ".")})
-        sp = split_now(backend)
-        if sp.get("model") and sp.get("loaded"):
-            out["measured_with"] = sp["model"]   # its memory counted as used: the real max is higher once it unloads
-        ctxmax_cache[key] = (time.time(), out)
+            wait = min(ctxmax.FIRST_WAIT, max(0.0, float(one("wait") or ctxmax.FIRST_WAIT)))
+        except ValueError:
+            wait = ctxmax.FIRST_WAIT
+        out = sizer.ask(p, wait=wait)
+        if out.get("error"):
+            return h._json({"ok": False, "error": out["error"]})
         h._json(dict(out, ok=True))
 
     def cancel_job(h, body):
@@ -1752,7 +1755,7 @@ def register(ctx, args):
             h._json({"ok": False, "error": str(e)}, getattr(e, "status", 502))
 
     ctx.post_routes["/api/ai/web"] = web
-    ctx.get_routes.update({"/api/ai/targets": targets, "/api/ai/search": search, "/api/ai/files": files, "/api/job": job, "/api/ai/ctxmax": ctxmax, "/api/ai/ollama": ollama,
+    ctx.get_routes.update({"/api/ai/targets": targets, "/api/ai/search": search, "/api/ai/files": files, "/api/job": job, "/api/ai/ctxmax": ctxmax_route, "/api/ai/ollama": ollama,
                            "/api/ai/models": disk_models})
     act = {"at": 0.0, "data": None, "lock": threading.Lock()}
 

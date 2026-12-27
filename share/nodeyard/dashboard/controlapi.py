@@ -244,11 +244,13 @@ def resolve_model_id(backend, requested):
     return wanted
 
 
-def prepare_chat_target(backend, target, body, rows):
+def prepare_chat_target(backend, target, body, rows, default_ctx=None, used=None):
     """Start an unloaded split target, or switch a downloaded split file into service.
 
     Ollama targets are returned unchanged: Ollama loads an installed model when its
     OpenAI chat endpoint receives the request.
+    default_ctx: the context a switch asks for when the request names none ("max" when Settings say
+    Max for RAM), before the old model's. used: a dict that gets the switch's "ctx" and "file".
     """
     sp = split_state(backend) or {}
     if target == "split":
@@ -281,7 +283,9 @@ def prepare_chat_target(backend, target, body, rows):
         if sp and sp.get("ready") and not sp.get("stale") and model_answering(backend):
             # Switching now would cut off another chat mid-answer (Hermes side tasks used to do this).
             raise aiapi.AIError("%s %s is still answering another chat). Wait for it to finish." % (ANSWERING, sp.get("model") or "the loaded model"), 409)
-        ctx = body.get("ctx") or body.get("context_length") or (sp.get("ctx") if sp else None) or 8192
+        ctx = body.get("ctx") or body.get("context_length") or default_ctx or (sp.get("ctx") if sp else None) or 8192
+        if used is not None:
+            used.update(ctx=ctx, file=file)
         return "split", backend.run("switch", {"local": True, "file": file, "ctx": ctx, "keep_old": True})
     return target, ""
 
@@ -607,8 +611,13 @@ def client_disconnected(handler):
         return True
 
 
-def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_split, load_job, start_later=None):
-    """Handle an OpenAI non-stream request while upstream model services stream internally."""
+def wants_max(ctx):
+    return isinstance(ctx, str) and ctx.strip().lower() in ("max", "auto")
+
+
+def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_split, load_job, start_later=None, refit=None):
+    """Handle an OpenAI non-stream request while upstream model services stream internally.
+    refit: called once the model is loaded, to fit the request into the context it really got."""
     class SilentTurn:
         id = secrets.token_hex(8)
 
@@ -656,6 +665,11 @@ def chat_nonstream(handler, backend, target, requested_model, payload, wait_for_
             return None
         if disconnected():
             return None
+        if refit is not None:
+            try:
+                refit()
+            except (TypeError, ValueError) as e:
+                return openai_error(handler, str(e), 400, "context_length_exceeded")
         try:
             supports_on_conn = "on_conn" in inspect.signature(backend.open_chat).parameters
         except (TypeError, ValueError):
@@ -758,6 +772,22 @@ def register(ctx, args):
 
     def fail(h, e):
         h._json({"ok": False, "error": str(e)}, getattr(e, "code", 400) if isinstance(e, aiapi.AIError) else 500)
+
+    def chat_settings():
+        # Settings register after this module: read them when a request comes, not now
+        s = getattr(ctx, "settings", None)
+        try:
+            return s.chat_defaults() if s is not None else {}
+        except Exception:  # noqa: BLE001 -- unreadable settings: the built-in defaults
+            return {}
+
+    def max_default():
+        """"max" when Settings › Chat say Max for RAM, else None (then a switch keeps the old model's context)."""
+        return "max" if chat_settings().get("context_max") is True else None
+
+    def load_ctx():
+        """The context a load asks for when the request names none: Settings' Max for RAM or their number."""
+        return max_default() or int(chat_settings().get("context_length") or 8192)
 
     def status(h, q):
         sp = split_state(backend)
@@ -879,7 +909,7 @@ def register(ctx, args):
                 return h._json({"ok": True, "job": "", "message": "Loaded %s on Ollama (%s)." % (row["name"], node)})
             if row["loaded"]:
                 return h._json({"ok": True, "job": "", "message": "%s is already %s." % (row["file"], "running" if row["ready"] else "loading")})
-            params = {"local": True, "file": row["file"], "ctx": body.get("ctx") or 8192, "keep_old": True}
+            params = {"local": True, "file": row["file"], "ctx": body.get("ctx") or load_ctx(), "keep_old": True}
             if row["active"] and not row["loaded"]:
                 job = backend.run("split-load", {})       # the same model, only unloaded
             else:
@@ -1094,12 +1124,14 @@ def register(ctx, args):
             if key in body and body[key] not in (None, False, 0, {}):
                 return openai_error(h, "%s is not supported by this model gateway." % key, 400)
         start_later = None
+        switched = {}   # the switch prepare_chat_target started, if it did: its "ctx" and "file"
+        refit = None    # fits the request after the load when its context isn't known before it
         if target == "split" or target.startswith("split:"):
             try:
                 rows, _ = describe(backend)
                 asked = target
                 try:
-                    target, load_job = prepare_chat_target(backend, asked, body, rows)
+                    target, load_job = prepare_chat_target(backend, asked, body, rows, default_ctx=max_default(), used=switched)
                     split = split_state(backend) or {}
                     wait_for_split = not (split.get("ready") and not split.get("stale"))
                 except aiapi.AIError as e:
@@ -1107,7 +1139,7 @@ def register(ctx, args):
                         raise
                     # Another load/switch owns the model right now: queue behind it instead of failing.
                     target, wait_for_split = "split", True
-                    start_later = lambda: prepare_chat_target(backend, asked, body, describe(backend)[0])[1]
+                    start_later = lambda: prepare_chat_target(backend, asked, body, describe(backend)[0], default_ctx=max_default())[1]
             except aiapi.AIError as e:
                 return openai_error(h, str(e), getattr(e, "code", 502))
         # Settings › Agent prompts: a smaller prompt is read sooner (minutes on a cluster of small machines).
@@ -1118,17 +1150,29 @@ def register(ctx, args):
         if target == "split":
             # Agents are told the window is ctxfit.AGENT_WINDOW; make this request fit the one really loaded.
             split = split_state(backend) or {}
-            try:
-                n_ctx = int(body.get("ctx") or body.get("context_length") or split.get("ctx") or 8192) if (load_job or start_later) else int(split.get("ctx") or 8192)
-                fitted, fitted_tools, fitted_max, report = ctxfit.fit(payload["messages"], payload.get("tools"), n_ctx, payload.get("max_tokens") or 0)
-            except (TypeError, ValueError) as e:
-                # the standard code makes agents compress their history and retry instead of giving up
-                return openai_error(h, str(e), 400, "context_length_exceeded")
-            payload["messages"] = fitted
-            if fitted_tools is not None and "tools" in payload:
-                payload["tools"] = fitted_tools
-            if payload.get("max_tokens") or report:
-                payload["max_tokens"] = fitted_max
+
+            def fit_into(n_ctx):
+                fitted, fitted_tools, fitted_max, report = ctxfit.fit(payload["messages"], payload.get("tools"), int(n_ctx), payload.get("max_tokens") or 0)
+                payload["messages"] = fitted
+                if fitted_tools is not None and "tools" in payload:
+                    payload["tools"] = fitted_tools
+                if payload.get("max_tokens") or report:
+                    payload["max_tokens"] = fitted_max
+
+            if load_job or start_later:
+                want = (body.get("ctx") or body.get("context_length") or switched.get("ctx")
+                        or (max_default() if start_later else None) or split.get("ctx") or 8192)
+            else:
+                want = split.get("ctx") or 8192
+            if wants_max(want):
+                # a --ctx max load sizes the context to the RAM: only known once it's loaded (never fit into 8k meanwhile)
+                refit = lambda: fit_into((split_state(backend) or {}).get("ctx") or 8192)  # noqa: E731
+            else:
+                try:
+                    fit_into(want)
+                except (TypeError, ValueError) as e:
+                    # the standard code makes agents compress their history and retry instead of giving up
+                    return openai_error(h, str(e), 400, "context_length_exceeded")
         own_progress = streaming and body.get("return_progress") is True and target == "split"
         show_reading = streaming and target == "split" and not own_progress
         if own_progress or show_reading:
@@ -1136,7 +1180,7 @@ def register(ctx, args):
         # OpenAI Chat Completions defaults to JSON unless the caller explicitly requests streaming.
         if not streaming:
             if key_entry is None:
-                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
+                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later, refit)
             sent = {}
             real_json = h._json
 
@@ -1145,7 +1189,7 @@ def register(ctx, args):
                 return real_json(obj, code, extra)
             h._json = counting_json
             try:
-                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later)
+                return chat_nonstream(h, backend, target, requested_model, payload, wait_for_split, load_job, start_later, refit)
             finally:
                 del h._json
                 done = sent.get("obj")
@@ -1173,6 +1217,11 @@ def register(ctx, args):
                                                                client_gone=lambda: box.get("gone", False), start=start_later):
                     turn.finish("stopped", "The client left while the model was loading.")
                     return
+                if refit is not None:
+                    try:
+                        refit()
+                    except (TypeError, ValueError) as e:
+                        raise aiapi.AIError(str(e), 400)
                 if target.startswith("ollama:") and ollama_loaded(backend, target) is not True:
                     ollama_stop = threading.Event()
                     threading.Thread(target=watch_ollama_load, args=(backend, target, turn, ollama_stop),
