@@ -1,13 +1,16 @@
 """A pretend AI back end for the demo (and the tests): canned model search, a streaming chat, tasks that
 print a few lines, and Ollama models that can be loaded and unloaded. Nothing leaves this computer."""
 import json
+import math
 import re
 import secrets
 import threading
 import time
 
 import aiapi
+import ctxplan
 
+MiB = 1024 ** 2
 GiB = 1024 ** 3
 
 MODELS = [
@@ -213,7 +216,7 @@ class DemoAI:
         return "demo-api-key-0000-0000-0000-0000"
 
     # ---- tasks ------------------------------------------------------------------
-    def run(self, action, p):
+    def run(self, action, p, env=None):
         title, argv = aiapi.build_command(action, p, {n["name"] for n in (self.store.snapshot()["state"] or {"nodes": []})["nodes"]}, "/etc/nodeyard/secrets/ai-split-api-key")
         exclusive = action not in aiapi.SHARED_ACTIONS
         with self.lock:
@@ -224,12 +227,50 @@ class DemoAI:
                    "exclusive": exclusive, "cancel_requested": False}
             self.jobs[jid] = job
             self.order.append(jid)
-        threading.Thread(target=self._play, args=(job, argv, action), daemon=True).start()
+        threading.Thread(target=self._play, args=(job, argv, action, self._plan_lines(p) if action == "plan" else None), daemon=True).start()
         return jid
 
-    def _play(self, job, argv, action):
+    def _plan_lines(self, p):
+        """What a plan prints: the model spread over the demo's machines by free memory, and the context they'd hold."""
+        file = str(p.get("file") or "")
+        size = next((it["bytes"] for n in self.disk_models()["nodes"] for it in n["items"] if it["kind"] == "model" and it["name"] == file), 0)
+        size = size or next((f["size"] for f in (DemoHF().files(p["repo"]) if any(m[0] == p.get("repo") for m in MODELS) else []) if f["file"] == file), 0)
+        state = self.store.snapshot()["state"] or {"nodes": [], "pods": []}
+        running = (state.get("ai") or {}).get("split") or {}
+        size = size or (sum(x["mib"] for x in running.get("shares") or []) * MiB if running.get("model") == file else 0)
+        rows = []
+        for n in state["nodes"]:
+            if p.get("nodes") and n["name"] not in p["nodes"]:
+                continue
+            old = sum(x.get("mem") or 0 for x in state["pods"] if x["node"] == n["name"] and x["namespace"] == "ai-split")   # it unloads first
+            rows.append({"name": n["name"], "total": int(n["mem_total"] / MiB), "free": int((n["mem_total"] - n["mem_used"] + old) / MiB)})
+        rows.sort(key=lambda r: -r["free"])
+        left, places = math.ceil(size / MiB), []
+        for i, r in enumerate(rows):
+            other = 1280 if i == 0 else 256
+            take = max(0, min(left, int((r["free"] - other) * 0.8)))
+            left -= take
+            if take:
+                places.append(dict(r, gpu=False, model=take, other=other, card=0, vram=0))
+        if not size or not places or left > 0:
+            return ["Planning the split of the model across your nodes...", "Not enough free memory for this model."]
+        for r in places:
+            r["share"] = round(r["model"] * MiB / size, 6)
+        small = size < 9e9
+        shape = {"n_layer": 28 if small else 48, "n_head_kv": 4, "n_embd": 2048, "key_length": 128, "value_length": 128, "n_ctx_train": 131072 if small else 262144}
+        kv = p.get("kv_cache") or "f16"
+        plan = ctxplan.places_plan(places, ctxplan.kv_bytes_per_token(shape, kv), params=shape)
+        lines = ["Planning the split of the model across your nodes..."]
+        lines += ["%-10s %4.1f GiB (%d%%)" % (r["name"], r["model"] / 1024, round(r["share"] * 100)) for r in places]
+        lines += ["It fits: %.1f GiB of %.1f GiB free." % (size / GiB, sum(r["free"] for r in rows) / 1024)]
+        if p.get("ctx") == "max":
+            lines += ["Context: %d tokens, %s KV cache spread across the nodes:" % (plan["recommended"], kv),
+                      "Context plan: %d %s" % (plan["recommended"], json.dumps(plan, separators=(",", ":")))]
+        return lines
+
+    def _play(self, job, argv, action, plan_lines=None):
         script = {
-            "plan": ["Planning the split of the model across your nodes...", "debian-1   10.7 GiB (61%)", "archlinux  4.8 GiB (27%)", "worker     1.8 GiB (10%)", "It fits: 17.3 GiB of 20.1 GiB free."],
+            "plan": plan_lines,
             "deploy": ["> Replacing the running model", "Disk on debian-1: 849 GiB free", "created job/model-download", "created deployment/rpc-debian-1", "created deployment/llama-main", "OK Deployed. The model downloads, then loads."],
             "split-unload": ["> Unloading the split model", "deployment.apps/llama-main scaled", "OK Memory is free again."],
             "split-load": ["> Loading the split model", "deployment.apps/llama-main scaled", "OK Loading; this takes a minute or two."],

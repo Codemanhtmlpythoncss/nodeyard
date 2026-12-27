@@ -21,7 +21,7 @@ class Backend:
         self.text, self.status, self.runs = text, status, []
         self.store = SimpleNamespace(snapshot=lambda: {"state": {"ai": {"split": split}}})
 
-    def run(self, action, p):
+    def run(self, action, p, env=None):
         self.runs.append((action, dict(p)))
         return "job-1"
 
