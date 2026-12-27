@@ -1085,7 +1085,12 @@ body.desk-mode:has(#ny-player.on) .desk-page { padding-bottom: 84px; }
 .full-list li { display: flex; gap: 10px; align-items: flex-start; }
 .full-list li .dot { margin-top: 6px; }
 .full-list li div { display: grid; gap: 2px; min-width: 0; }
-.full-list li span { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.full-list li div > span { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+
+/* Check the AI model: the steps between this server and the model */
+#modelm { display: flex; flex-direction: column; max-height: 80vh; bottom: auto; } #modelm .modal-body { overflow: auto; min-height: 0; max-height: none; }
+#modelm .note.bad { color: var(--text); } #modelm .note p { margin: 6px 0 0; } #modelm .logbox { min-height: 0; max-height: 240px; margin-top: 8px; }
+.model-steps li > .chip { margin-left: auto; }
 
 /* Storage: what's using the space */
 .du-nodes { display: grid; gap: 6px; }

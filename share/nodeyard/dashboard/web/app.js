@@ -1182,20 +1182,22 @@
     const m = r.model, c = r.cluster || {};
     const modelLine = !m ? "" : ({ ok: ["good", "The AI model answers"], busy: ["good", "The AI model is busy answering"], none: ["", "No split model is deployed"],
       unloaded: ["", "The AI model is unloaded"], loading: ["warn", "The AI model is still loading"], stale: ["bad", "The AI model needed reloading"],
-      broken: ["bad", "The AI model wasn't answering"] })[m.state] || ["", m.state];
+      broken: ["bad", "The AI model wasn't answering"], unreachable: ["bad", "The AI model can't be reached"] })[m.state] || ["", m.state];
+    const cut = m && m.state === "unreachable";      // leave that on screen: a reload would hide it
     setHTML(body, html`<ul class="full-list">
         <li><i class="dot ${c.read ? "good" : "warn"}"></i><div><b>${c.read ? "Read the cluster again" : "The cluster read is still running"}</b><span>${c.ready}/${c.nodes} nodes ready${c.error ? " · " + c.error : ""}</span></div></li>
         ${m ? html`<li><i class="dot ${modelLine[0]}"></i><div><b>${modelLine[1]}</b><span>${m.detail}${m.action ? " · " + (m.action === "reloading" ? "Reloading it now: it's back in a few minutes (the AI page shows the progress)." : m.action) : ""}</span></div></li>` : ""}
         <li><i class="dot good"></i><div><b>Cleared</b><span>${(r.cleared || []).join(", ")}</span></div></li>
-      </ul><p class="muted small" id="full-reload">Reloading the page in 4 s…</p>
-      <div class="row"><button class="btn primary" data-act="full-reload">Reload now</button><button class="btn" data-act="full-stay">Stay on this page</button></div>`);
+      </ul>${cut ? "" : html`<p class="muted small" id="full-reload">Reloading the page in 4 s…</p>`}
+      <div class="row">${cut ? html`<button class="btn primary" data-model-check="split">Find out why</button>` : ""}<button class="btn ${cut ? "" : "primary"}" data-act="full-reload">Reload now</button><button class="btn" data-act="full-stay">Stay on this page</button></div>`);
+    if (cut) return;
     let left = 4;
     S.fullTimer = setInterval(() => {
       left--; const el = $("#full-reload"); if (el) el.textContent = "Reloading the page in " + left + " s…";
       if (left <= 0) { clearInterval(S.fullTimer); location.reload(); }
     }, 1000);
   }
-  function closeModals() { $("#palette").classList.remove("on"); $("#helpm").classList.remove("on"); $("#jobm").classList.remove("on"); $("#fullm").classList.remove("on"); $("#fixm").classList.remove("on"); clearInterval(S.fullTimer); clearInterval(jobTimer); if (!S.drawer) $("#scrim").classList.remove("on"); }
+  function closeModals() { $("#palette").classList.remove("on"); $("#helpm").classList.remove("on"); $("#jobm").classList.remove("on"); $("#fullm").classList.remove("on"); $("#fixm").classList.remove("on"); $("#modelm").classList.remove("on"); clearInterval(S.fullTimer); clearInterval(jobTimer); if (!S.drawer) $("#scrim").classList.remove("on"); }
 
   // ---- Fix: one place to diagnose and repair common cluster problems.
   // Diagnostics = nodeyard's own Doctor checks + node readiness + device reachability (all real reads).
@@ -1551,7 +1553,7 @@
   });
 
   NY.ui = { hooks: [], bar, tempClass, nodeState, S, V, $, $$, store, chip, statusChip, ip, card, table, metric, seg, empty, ago, plural, frac, toast, copyText, getJSON, postJSON, setPath, getPath, syncControls,
-    fillSelect, openDrawer, startJob, openJob, aiSummary, load, go, queueRender, removeNode };
+    fillSelect, openDrawer, startJob, openJob, aiSummary, load, go, queueRender, removeNode, closeModals };
   buildNav();
   const saved = store.get("view", "overview");
   if (!location.hash && VIEWS.some((v) => v.id === saved)) S.view = saved;

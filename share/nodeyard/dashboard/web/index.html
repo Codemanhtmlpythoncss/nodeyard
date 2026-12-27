@@ -140,6 +140,10 @@
   <div class="modal-head"><b>Full refresh</b><span class="spacer"></span><button class="btn small" data-act="full-close">Close</button></div>
   <div class="modal-body" id="fullbody"></div>
 </div>
+<div class="modal" id="modelm" role="dialog" aria-label="Check the AI model" tabindex="-1">
+  <div class="modal-head"><b>Check the AI model</b><span class="spacer"></span><button class="btn small" id="modelagain" data-mc="again">Check again</button><button class="btn small" data-mc="close">Close</button></div>
+  <div class="modal-body" id="modelbody" aria-live="polite"></div>
+</div>
 <div class="modal wide" id="fixm" role="dialog" aria-label="Fix cluster problems" tabindex="-1">
   <div class="modal-head"><b>Fix cluster problems</b><span id="fixstatus" class="faint small"></span><span class="spacer"></span><button class="btn small" id="fixrerun" data-fix="rerun">Re-check</button><button class="btn small" data-fix="close">Close</button></div>
   <div class="modal-body" id="fixbody"></div>
@@ -162,6 +166,7 @@
 <script src="connections.js"></script>
 <script src="ctxslider.js"></script>
 <script src="ai.js"></script>
+<script src="modelcheck.js"></script>
 <script src="galaxy.js"></script>
 <script src="settings.js"></script>
 <script src="access.js"></script>

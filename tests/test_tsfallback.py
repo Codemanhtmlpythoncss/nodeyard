@@ -74,6 +74,45 @@ class FallbackTests(Demo):
         paths = [self.on(back)[0]["yard-4"]["path"] for _ in range(3)]
         self.assertEqual(paths, ["tailscale", "tailscale", "lan"])
 
+    # The network card is told to work out checksums for the pod network (its own words: "tx checksum offload"), and
+    # redirecting such a packet leaves a wrong checksum in it: the other machine drops every TCP packet, while ping works.
+    OFFLOAD = "ethtool -k flannel.1\t0\tFeatures for flannel.1:\\n\\ttx-checksum-ipv4: off [fixed]\\n\\ttx-checksum-ip-generic: %s\\n\n"
+
+    def offload_file(self):
+        return self.root / "var/lib/nodeyard/relink/tsfb-checksums"
+
+    def test_pod_network_checksums_are_made_here_while_redirected(self):
+        _, plan = self.on(self.OFFLOAD % "on" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        off = plan.find("ethtool -K flannel.1 tx-checksum-ip-generic off")
+        self.assertGreaterEqual(off, 0, plan)
+        self.assertLess(off, plan.find("DNAT"))     # before the first packet is redirected
+        self.assertTrue(self.offload_file().exists())
+        # k3s makes flannel.1 again when it restarts, with the setting back on: it is switched off again
+        _, plan = self.on(self.OFFLOAD % "on" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        self.assertIn("ethtool -K flannel.1 tx-checksum-ip-generic off", plan)
+        _, plan = self.on(self.OFFLOAD % "off" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        self.assertNotIn("ethtool -K", plan)
+
+    def test_checksums_go_back_with_the_lan(self):
+        self.on(self.OFFLOAD % "on" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        back = self.OFFLOAD % "off" + "curl *yard-4:10250:192.168.1.13:10250*\t0\t\n" + LAN2 + TS4 + STATUS + TS0 + NODES
+        plans = [self.on(back)[1] for _ in range(4)]
+        self.assertEqual(["ethtool -K flannel.1 tx-checksum-ip-generic on" in p for p in plans], [False, False, True, False], plans)
+        self.assertFalse(self.offload_file().exists())
+
+    def test_checksums_go_back_when_it_is_turned_off(self):
+        self.on(self.OFFLOAD % "on" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        r = self.nodeyard("--json", "tailscale-fallback", "off", rules=self.OFFLOAD % "off" + LAN2 + TS4 + STATUS + TS0 + NODES)
+        self.assertIn("ethtool -K flannel.1 tx-checksum-ip-generic on", r.stdout)
+        self.assertFalse(self.offload_file().exists())
+
+    def test_checksums_someone_else_switched_off_are_left_alone(self):
+        all_lan = "curl *yard-4:10250:192.168.1.13:10250*\t0\t\n" + LAN2 + STATUS + TS0 + NODES
+        for state, rules in (("on", all_lan), ("off", LAN2 + TS4 + STATUS + TS0 + NODES)):
+            _, plan = self.on(self.OFFLOAD % state + rules)
+            self.assertNotIn("ethtool -K", plan)
+            self.assertFalse(self.offload_file().exists())
+
     def test_nothing_is_left_when_the_last_other_machine_is_removed(self):
         self.on(LAN2 + TS4 + STATUS + TS0 + NODES)
         state = self.root / "var/lib/nodeyard/relink"

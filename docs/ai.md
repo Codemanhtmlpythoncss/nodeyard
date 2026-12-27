@@ -100,6 +100,7 @@ nodeyard ai split deploy [same options] [--ctx 16384 | --ctx max] [--think on|of
                          [--nodeport 31435 | --nodeport 0] [--api-key-file PATH] [--alias NAME]
 nodeyard ai split status
 nodeyard ai split test [--prompt TEXT] [--api-key-file PATH]
+nodeyard ai split diagnose [--quick] [--json]
 nodeyard ai split switch --model owner/repo:file.gguf [--keep-old] [deploy options]
 nodeyard ai split unload | load
 nodeyard ai split undeploy [--force] [--purge]
@@ -126,6 +127,17 @@ On one machine with a graphics card, the card and the RAM count as one pool: a
 context too long for the card moves part of the model to RAM, which is slower.
 When the whole model fits on the card, **Max for RAM** stays at a size that keeps
 it there (or 16384 tokens, if that is more); drag further to use the RAM too.
+
+**When the model times out**, `sudo nodeyard ai split diagnose` checks every
+step between the server and the model, in order: is its machine in the cluster,
+is the model's pod running and ready, does the machine answer, do connections
+reach the model's port, does the model answer on its own machine, and does it
+answer from here. It then says which step fails, why, and what to do, with the
+model's last log lines. `--quick` leaves out the look from the model's own
+machine (a short helper pod); `--json` prints the result for scripts. The
+dashboard has the same check: **Check connection** on the split model's card,
+and **Find out why** under a chat error or a failed keep-warm ping. A chat that
+can't reach the model also says the reason in its error.
 
 **NVIDIA graphics cards** speed it up. On the machine with the card (its
 NVIDIA driver must already work: `nvidia-smi`), run `sudo nodeyard ai gpu

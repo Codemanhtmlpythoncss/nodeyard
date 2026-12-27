@@ -14,7 +14,10 @@
 #   - TCP, and the pod network's VXLAN packets (UDP 8472), sent to the LAN
 #     address go to the Tailscale address instead (nat table, own chains);
 #   - a smaller TCP segment size for that node's pods, because Tailscale
-#     carries smaller packets than a LAN.
+#     carries smaller packets than a LAN;
+#   - the pod network's checksums made by the kernel instead of being left to
+#     the network card (tsfb_checksums): a redirected VXLAN packet otherwise
+#     arrives with a wrong checksum, and the other machine drops it.
 #
 # Never other UDP: tailscaled itself sends its packets to LAN addresses, and
 # redirecting those would send Tailscale through Tailscale. Ping isn't
@@ -37,6 +40,8 @@ TSFB_CHAIN="NODEYARD-TSFB"
 TSFB_SNAT="NODEYARD-TSFB-SNAT"
 TSFB_MSS="NODEYARD-TSFB-MSS"
 TSFB_IFACE="tailscale0"
+TSFB_VXLAN="flannel.1"      # the pod network's own interface
+TSFB_OFFLOAD="tx-checksum-ip-generic"
 TSFB_PORTS="28100-28299"    # source ports that are never redirected
 TSFB_REFRESH=45             # seconds between reads of the node list
 TSFB_GOOD=3                 # LAN checks in a row that must pass to go back to it
@@ -379,6 +384,42 @@ tsfb_unjump() {
     return 0
 }
 
+# tsfb_checksums off|on -- while the pod network's packets are redirected, its
+# checksums must be complete before they are sent ("off"); "on" gives the
+# interface its own setting back, if it was changed here.
+#
+# TCP between pods leaves flannel.1 with the checksum still to be filled in
+# (tx-checksum-ip-generic). Redirecting the VXLAN packet around it then gives
+# that packet a wrong checksum of its own, and the receiving kernel drops it
+# (UdpInCsumErrors in 'nstat -az'). Ping has nothing to fill in and gets
+# through, so the machine looks fine while no connection to its pods opens:
+# the model on it only ever "timed out".
+#
+# k3s makes flannel.1 anew when it starts, with the setting on, so this is
+# looked at on every pass.
+tsfb_checksums() {
+    local tool f now
+    f="$(tsfb_file checksums)"
+    [[ "$1" == off || -e "$f" ]] || return 0
+    if ! tool="$(tsfb_tool ethtool)"; then
+        [[ "$1" == on ]] || relink_log "ethtool is missing, so connections to pods on machines reached over Tailscale may time out"
+        return 0
+    fi
+    now="$("$tool" -k "$TSFB_VXLAN" 2>/dev/null | awk -v k="${TSFB_OFFLOAD}:" '$1 == k { print $2; exit }' || true)"
+    if [[ "$1" == off && "$now" == on ]]; then
+        if ! ny_run "$tool" -K "$TSFB_VXLAN" "$TSFB_OFFLOAD" off >/dev/null; then
+            relink_log "couldn't switch off ${TSFB_OFFLOAD} on ${TSFB_VXLAN}, so connections to pods on machines reached over Tailscale may time out"
+            return 0
+        fi
+        relink_log "the kernel now makes the pod network's checksums (${TSFB_VXLAN}), so they stay right over Tailscale"
+        [[ "$NY_DRY_RUN" -eq 1 ]] || { mkdir -p -- "$(dirname -- "$f")" && printf '%s\n' "$TSFB_VXLAN" >"$f"; } 2>/dev/null || true
+    elif [[ "$1" == on ]]; then
+        [[ "$now" != off ]] || ny_run "$tool" -K "$TSFB_VXLAN" "$TSFB_OFFLOAD" on >/dev/null || true
+        [[ "$NY_DRY_RUN" -eq 1 ]] || rm -f -- "$f"
+    fi
+    return 0
+}
+
 tsfb_apply() {
     local i any=0
     for i in "${!TP_NAME[@]}"; do
@@ -388,6 +429,7 @@ tsfb_apply() {
         tsfb_clear
         return 0
     fi
+    tsfb_checksums off
     tsfb_restore "$(tsfb_nat_rules)" || return 1
     tsfb_jump nat OUTPUT "$TSFB_CHAIN" || return 1
     tsfb_jump nat PREROUTING "$TSFB_CHAIN" || return 1
@@ -401,6 +443,7 @@ tsfb_apply() {
 # tsfb_clear -- remove every redirect (nothing happens if there are none).
 tsfb_clear() {
     local ipt t c
+    tsfb_checksums on
     ipt="$(tsfb_tool iptables)" || return 0
     ny_simulating && return 0
     if "$ipt" -w 5 -t nat -S "$TSFB_CHAIN" >/dev/null 2>&1; then

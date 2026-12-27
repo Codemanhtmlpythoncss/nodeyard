@@ -189,6 +189,12 @@ row, it goes back.
   that node) before Tailscale is used for it.
 - Only TCP and the pod network's own packets are redirected. Ping isn't, so
   it still tells you about the real LAN.
+- While something is redirected, nodeyard turns off "TX checksum offload" on
+  the pod network's device (`flannel.1`) and turns it back on afterwards.
+  Without that, redirected pod connections leave with a wrong checksum and the
+  other end throws them away: ping works, but every connection to a pod there
+  times out. `ethtool -k flannel.1 | grep tx-checksum-ip-generic` shows it. If
+  it was already off, nodeyard leaves it alone.
 - Tailscale can be slower than a LAN, and much slower when it has to relay
   (DERP), so a model split across it runs slower.
 

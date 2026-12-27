@@ -7,6 +7,7 @@ ny_cmd "ai split plan" ai_split_plan "AI" "Experimental: plan where one model's 
 ny_cmd "ai split deploy" ai_split_deploy "AI" "Experimental: deploy one model across CPU, GPU, and nodes" ai
 ny_cmd "ai split status" ai_split_status "AI" "Experimental: download/load progress of the split model" ai
 ny_cmd "ai split test" ai_split_test "AI" "Experimental: send the split model a prompt and time it" ai
+ny_cmd "ai split diagnose" ai_split_diagnose "AI" "Why can't the model be reached? Checks every step between this server and it" ai json
 ny_cmd "ai gate install" ai_gate_install "AI" "Experimental: no API key needed from your own network (Tailscale, LAN); outside addresses still need it" ai
 ny_cmd "ai gate remove" ai_gate_remove "AI" "Experimental: remove the model gate (the API key is needed everywhere again)" ai
 ny_cmd "ai gate status" ai_gate_status "AI" "Experimental: show the model gate" ai
@@ -2006,7 +2007,7 @@ ai_split_test() {
     local -a hdrs=(-H 'Content-Type: application/json')
     if [[ -n "$key" ]]; then hdrs+=(-H "Authorization: Bearer ${key}"); fi
     out="$(curl -s --max-time 900 "http://${cip}:8080/v1/chat/completions" "${hdrs[@]}" -d "$body" || true)"
-    [[ -n "$out" ]] || ny_die "No answer (is it ready? check: nodeyard ai split status)"
+    [[ -n "$out" ]] || ny_die "No answer." "Find out why: sudo nodeyard ai split diagnose"
     if have python3; then
         python3 -c 'import sys,json
 d=json.loads(sys.argv[1]); t=d.get("timings",{})
@@ -2017,6 +2018,44 @@ print("speed: %.1f words(tokens)/s generating, %.1f tokens/s reading the prompt"
         printf '%s\n' "$out"
     fi
     return 0
+}
+
+ai_split_diagnose_help() {
+    cat <<'HELP'
+Usage: nodeyard ai split diagnose [--quick] [--json]
+
+Checks every step between this server and the split model, in order: its
+machine, its server, the link between the machines, the pod network and the
+model's own answer. Names the step that breaks, why, and what to do about it.
+
+It also asks the model from its own machine, with a small helper that is
+removed again, and shows its last log lines. --quick leaves those out.
+Exit code 0 means the model answers.
+HELP
+}
+
+ai_split_diagnose() {
+    ny_need_kube
+    have python3 || ny_die "This check needs python3." "Install it, e.g.: sudo apt install python3" "$NY_E_PRECONDITION"
+    local -a opts=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --quick) opts+=(--quick) ;;
+            *) ny_usage_error "Unknown option: $1" "nodeyard ai split diagnose [--quick] [--json]" ;;
+        esac
+        shift
+    done
+    if [[ "$NY_DEMO" -eq 1 ]]; then opts+=(--demo); else opts+=(--kubeconfig "$(ny_kube_config)"); fi
+    local out rc=0
+    if [[ "$NY_JSON" -eq 1 ]]; then
+        out="$(python3 "${NY_SHARE}/dashboard/modelpath.py" --json "${opts[@]}")" || rc=$?
+        [[ -n "$out" ]] || ny_die "The check didn't finish."
+        ny_json_out "$out"
+        return "$rc"
+    fi
+    [[ " ${opts[*]} " == *" --quick "* ]] || ny_info "Checking every step (up to a minute)..."
+    python3 "${NY_SHARE}/dashboard/modelpath.py" "${opts[@]}" || rc=$?
+    return "$rc"
 }
 
 # ---------- the model gate: no API key from your own network ----------
