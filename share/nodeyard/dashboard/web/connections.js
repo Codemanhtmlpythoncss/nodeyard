@@ -29,13 +29,13 @@
     const el = $("#nd-conn"); if (!el) return;
     if (!C.devices) { setHTML(el, card("Connections", C.err ? html`<div class="note bad">${C.err}</div>` : html`<div class="empty"><div class="spin"></div>Checking every machine's connections…</div>`)); return; }
     const cols = [
-      { k: "name", t: "Device", v: (d) => d.name, r: (d) => html`<b>${d.name}</b>${d.k8s_ready === false ? html`<div class="sub">Kubernetes: NotReady</div>` : ""}` },
-      { k: "status", t: "Reachable", v: (d) => d.status, r: (d) => chip((overall[d.status] || [d.status])[0], (overall[d.status] || ["", ""])[1]) },
+      { k: "name", t: "Device", v: (d) => d.name, r: (d) => html`<b>${d.name}</b>${d.current === false ? html`<div class="sub">old record, no longer used</div>` : d.k8s_ready === false ? html`<div class="sub">Kubernetes: NotReady</div>` : ""}` },
+      { k: "status", t: "Reachable", v: (d) => d.status, r: (d) => (d.current === false ? chip("not checked") : chip((overall[d.status] || [d.status || "unknown"])[0], (overall[d.status] || ["", ""])[1])) },
       { k: "lan", t: "Wi-Fi/LAN", v: (d) => d.lan.address, r: (d) => pathCell(d, "lan") },
       { k: "ts", t: "Tailscale", v: (d) => d.tailscale.address, r: (d) => pathCell(d, "tailscale") },
       { k: "use", t: "Using", v: (d) => d.preferred || "", r: (d) => html`${d.preferred ? pathName[d.preferred] : html`<span class="faint">none</span>`}<div class="sub">${d.settings.preference === "auto" ? "automatic" : "prefers " + pathName[d.settings.preference]}${d.settings.failover ? "" : ", no failover"}</div>` },
       { k: "checked", t: "Checked", v: (d) => -(d.lan.checked_at || d.tailscale.checked_at || 0), r: (d) => { const t = Math.max(d.lan.checked_at || 0, d.tailscale.checked_at || 0); return t ? ago(t) + " ago" : "–"; } },
-      { k: "act", t: "", cls: "right nowrap", r: (d) => raw('<button class="btn small" data-conn="test" data-id="' + esc(d.id) + '"' + (C.busy[d.id] ? " disabled" : "") + ">" + (C.busy[d.id] ? "Testing…" : "Test now") + '</button> <button class="btn small" data-conn="edit" data-id="' + esc(d.id) + '">Settings</button> <button class="btn small danger" data-conn="remove" data-id="' + esc(d.id) + '"' + (C.busy[d.id] ? " disabled" : "") + ">Remove</button>") },
+      { k: "act", t: "", cls: "right nowrap", r: (d) => raw((d.current === false ? "" : '<button class="btn small" data-conn="test" data-id="' + esc(d.id) + '"' + (C.busy[d.id] ? " disabled" : "") + ">" + (C.busy[d.id] ? "Testing…" : "Test now") + '</button> <button class="btn small" data-conn="edit" data-id="' + esc(d.id) + '">Settings</button> ') + '<button class="btn small danger" data-conn="remove" data-id="' + esc(d.id) + '"' + (C.busy[d.id] ? " disabled" : "") + ">Remove</button>") },
     ];
     const events = C.devices.flatMap((d) => (d.history || []).map((e) => Object.assign({ device: d.name }, e))).sort((a, b) => b.time - a.time).slice(0, 8);
     setHTML(el, card("Connections", html`<p class="muted small" style="margin-top:0">Each machine's Wi-Fi/LAN and Tailscale address, found by the node agents and Kubernetes and checked separately (node agent and kubelet ports, not ping). A changed address is used once it answers; until then the last good one is kept.</p>
@@ -120,7 +120,7 @@
     const body = v.reset ? { id, reset: true } : { id, discovery: v.discovery, auto_update: v.auto_update, failover: v.failover, monitor: v.monitor, lan_enabled: v.lan_enabled,
       tailscale_enabled: v.tailscale_enabled, lan_override: v.lan_override.trim(), tailscale_override: v.tailscale_override.trim(), preference: v.preference, interval: +v.interval, timeout: +v.timeout };
     C.busy[id] = true; render();
-    try { const r = await postJSON("/api/devices/connections", body); if (r.ok) { Object.assign(d, r.device); toast("Saved and tested " + d.name + "."); } else toast(r.error || "Not saved."); }
+    try { const r = await postJSON("/api/devices/connections", body); if (r.ok) { Object.assign(d, r.device); toast("Saved and tested " + d.name + "."); U.load(true); } else toast(r.error || "Not saved."); }
     catch (e) { toast(e.message || "Couldn't reach the dashboard server; nothing was saved."); }
     finally { delete C.busy[id]; render(); }
   }

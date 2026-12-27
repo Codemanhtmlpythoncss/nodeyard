@@ -94,11 +94,11 @@
       && (!D.iface || /^[A-Za-z0-9_.-]{1,15}$/.test(D.iface)) && !D.busy);
     setHTML(root, html`<div class="grid g-2">
       ${card("One host, more devices", html`<p class="muted small" style="margin-top:0">Keep Nodeyard on this machine and use its dashboard to install and join worker devices over SSH. You do not need to open the router or copy the cluster token by hand.</p>
-        <ol class="small"><li>Enter the new device's private LAN or Tailscale IPv4 address.</li><li>Probe its SSH host key, then compare the fingerprint with that device through a trusted channel.</li><li>Confirm the worker install. Nodeyard copies its installer and joins it to this cluster.</li></ol>
+        <ol class="small"><li>Enter the new device's private LAN or Tailscale IP address or host name.</li><li>Probe its SSH host key, then compare the fingerprint with that device through a trusted channel.</li><li>Confirm the worker install. Nodeyard copies its installer and joins it to this cluster.</li></ol>
         <div class="note warn small">The web flow uses SSH keys already available to the Nodeyard host. It never asks for a password. The target must allow non-interactive administrator access; otherwise use the Terminal or run <code>nodeyard add-node worker</code> from a shell.</div>
         <div class="row mt" style="gap:8px"><button class="btn" data-open="tour">Take the guided tour</button><button class="btn" data-open="access">Network access</button></div>`)}
       ${card("Add a worker", html`<div class="grid g-3">
-        <label class="field-l">Private LAN or Tailscale IPv4<input id="setup-host" class="input" value="${D.host}" placeholder="192.168.1.25 or 100.x.y.z" spellcheck="false"></label>
+        <label class="field-l">Device address (IP or host name)<input id="setup-host" class="input" value="${D.host}" placeholder="192.168.1.25, 100.x.y.z or debian-1.local" spellcheck="false"></label>
         <label class="field-l">SSH user<input id="setup-user" class="input" value="${D.user}" placeholder="admin user" spellcheck="false" autocomplete="off"></label>
         <label class="field-l">SSH port<input id="setup-port" class="input" type="number" min="1" max="65535" value="${D.port}"></label>
       </div>
@@ -106,6 +106,7 @@
       <div class="row wrap mt" style="gap:8px"><button class="btn primary" data-setup="probe" ${D.busy ? raw("disabled") : ""}>${D.busy ? "Checking…" : "Probe SSH fingerprint"}</button>${D.probe ? chip("Key checked", "good") : ""}</div>
       ${D.error ? html`<div class="note bad mt">${D.error}</div>` : ""}
       ${fingerprints.length ? html`<div class="mt"><b>Confirm the host key</b><p class="faint small">Compare one fingerprint below with the fingerprint shown on the target device's console. The probe only reads SSH public keys; it does not log in or change the device.</p>
+        ${D.probe.address && D.probe.address !== D.probe.host ? html`<p class="faint small">${D.probe.host} is ${D.probe.address}</p>` : ""}
         ${fingerprints.map((f) => html`<label class="check"><input type="radio" name="setup-fingerprint" value="${f.fingerprint}" ${D.fingerprint === f.fingerprint ? raw("checked") : ""} data-setup-fp><span><b>${f.algorithm}</b> <code>${f.fingerprint}</code></span></label>`)}
         <label class="check mt"><input type="checkbox" id="setup-verified" ${D.verified ? raw("checked") : ""} data-setup-verified><span>I compared this fingerprint with the device through a trusted channel.</span></label>
       </div>` : ""}
@@ -167,10 +168,10 @@
     if (action) {
       if (action.dataset.netAction === "https-on") {
         if (!window.confirm("Enable Tailscale Serve for private HTTPS access to this dashboard?")) return;
-        startJob("https-on", {}, async (job) => { if (job && job.status === "ok") { await postJSON("/api/settings/public-refresh", {}); loadAccess(); } });
+        startJob("https-on", {}, async (job) => { if (job && job.status === "ok") { await postJSON("/api/settings/public-refresh", {}).catch(() => {}); loadAccess(); } });
       } else if (action.dataset.netAction === "public-api") {
         if (!window.confirm("Make the model API reachable from the public internet through Tailscale Funnel? Every request still needs the shared API key. This is separate from private /api/v1 access.")) return;
-        startJob("public-on", { what: "api" }, async (job) => { if (job && job.status === "ok") { await postJSON("/api/settings/public-refresh", {}); loadAccess(); } });
+        startJob("public-on", { what: "api" }, async (job) => { if (job && job.status === "ok") { await postJSON("/api/settings/public-refresh", {}).catch(() => {}); loadAccess(); } });
       }
       return;
     }

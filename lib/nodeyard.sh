@@ -60,6 +60,10 @@ shopt -s lastpipe
 . "${NY_HOME}/lib/modules/cluster.sh"
 # shellcheck source=modules/relink.sh
 . "${NY_HOME}/lib/modules/relink.sh"
+# shellcheck source=modules/tsfallback.sh
+. "${NY_HOME}/lib/modules/tsfallback.sh"
+# shellcheck source=modules/ipfollow.sh
+. "${NY_HOME}/lib/modules/ipfollow.sh"
 # shellcheck source=modules/ai.sh
 . "${NY_HOME}/lib/modules/ai.sh"
 # shellcheck source=modules/ai_split.sh

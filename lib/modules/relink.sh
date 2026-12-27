@@ -26,7 +26,7 @@
 # the server answers but Kubernetes still doesn't).
 
 ny_cmd "relink" relink_cmd "Nodes" "Reconnect nodes that dropped off after a cable was unplugged and plugged back in (no reboot)" relink json
-ny_cmd "relink-watch install" relink_watch_install_cmd "Nodes" "Reconnect dropped nodes automatically (runs 'relink --auto' every 20 s)" relink
+ny_cmd "relink-watch install" relink_watch_install_cmd "Nodes" "Reconnect dropped nodes automatically, here or everywhere with --all (runs 'relink --auto' every 20 s)" relink
 ny_cmd "relink-watch uninstall" relink_watch_uninstall_cmd "Nodes" "Stop reconnecting dropped nodes automatically" relink
 
 RELINK_UNIT="/etc/systemd/system/nodeyard-relink.service"
@@ -86,7 +86,7 @@ HELP
 
 relink_watch_install_cmd_help() {
     cat <<'HELP'
-Usage: nodeyard relink-watch install
+Usage: nodeyard relink-watch install [--all]
 
 Installs nodeyard-relink.timer, which runs 'nodeyard relink --auto' every 20
 seconds, so a machine whose network cable was unplugged and plugged back in
@@ -99,7 +99,14 @@ comes back by itself:
     the wired port is reset (at most hourly);
   - on a worker: when its cable comes back it announces itself to the server
     again; if the server answers but Kubernetes hasn't heard from this node
-    for 2 minutes, k3s-agent restarts (at most every 10 minutes).
+    for 2 minutes, k3s-agent restarts (at most every 10 minutes);
+  - on a worker whose own address changed (the router gave it another one):
+    k3s-agent is set to the new address and restarted, so Kubernetes and the
+    dashboard use it. The server's address never changes by itself;
+  - on both, with Tailscale: a machine that doesn't answer on the LAN is
+    reached over Tailscale until it does ('nodeyard tailscale-fallback').
+
+  --all   on the server: also install it on every worker that is Ready
 
 What it does goes to the journal: journalctl -t nodeyard-relink
 HELP
@@ -256,6 +263,13 @@ relink_clear() {
             RL_KUBELET[$node]=1
         fi
     fi
+    if tsfb_active_for "$ip"; then
+        # It answers because this server redirects its address to Tailscale;
+        # the node itself has to do the same to reach this server, which
+        # restarting k3s here doesn't change.
+        RL_ANSWERS[$node]=1 RL_KUBELET[$node]=0
+        RL_ADVICE[$node]="It is reached over Tailscale because ${ip} doesn't answer on the LAN, but it can't reach this server yet. If it stays like this, run on ${node}: sudo nodeyard relink-watch install"
+    fi
     if [[ "${RL_MACS[$node]}" == *" "* ]]; then
         RL_ADVICE[$node]="Two or more machines answer for ${ip} (${RL_MACS[$node]// /, }): an IP address conflict. Give the other machine its own address; until then this node will keep dropping out."
         relink_log "${node}: IP conflict on ${ip}: ${RL_MACS[$node]}"
@@ -357,6 +371,7 @@ relink_wired_dead() {
     for n in "${RL_NODES[@]}"; do
         relink_is_self "$n" && continue
         [[ -n "${RL_IP[$n]:-}" && "$(relink_route_dev "${RL_IP[$n]}")" == "$iface" ]] || continue
+        tsfb_active_for "${RL_IP[$n]}" && continue    # only answers through the redirect
         if [[ -n "${RL_ANSWERS[$n]+x}" ]]; then
             [[ "${RL_ANSWERS[$n]}" -eq 1 ]] && return 1
         else
@@ -408,12 +423,18 @@ relink_cmd() {
         [[ "${#named[@]}" -eq 0 ]] || ny_usage_error "On a worker, relink checks this machine only; run it on the server to name nodes."
         if [[ "$auto" -eq 1 ]]; then
             relink_lock 0 || return 0
+        else
+            relink_lock 30 || ny_warn "Another relink is still running; going ahead anyway."
         fi
+        ipf_pass
+        tsfb_pass
         relink_agent "$auto"
         return 0
     fi
     if [[ "$auto" -eq 1 ]]; then
         relink_lock 0 || return 0
+        ipf_pass
+        tsfb_pass
         relink_server_auto
         return 0
     fi
@@ -444,6 +465,7 @@ relink_cmd() {
         return 0
     }
     relink_lock 120 || ny_warn "Another relink is still running; going ahead anyway."
+    tsfb_pass
 
     local restarted=0 linked=0
     local -a answering=() silent=()
@@ -601,6 +623,9 @@ relink_server_auto() {
             if [[ "${RL_ANSWERS[$n]:-0}" -eq 1 && "${RL_KUBELET[$n]:-0}" -eq 1 ]]; then
                 relink_log "${n} NotReady for ${down}s: cleared stale network entries; it answers on ${RL_IFACE[$n]:-the network}"
                 answering="${answering:-$now}"
+            elif tsfb_active_for "${RL_IP[$n]:-none}"; then
+                relink_log "${n} NotReady for ${down}s: it is reached over Tailscale from here, but it doesn't reach this server (run 'nodeyard relink-watch install' on it)"
+                answering=""
             elif [[ "${RL_ANSWERS[$n]:-0}" -eq 1 ]]; then
                 relink_log "${n} NotReady for ${down}s: cleared stale network entries; it answers, but its kubelet doesn't (k3s-agent stopped there?)"
                 answering=""
@@ -665,10 +690,11 @@ relink_agent() {
     if [[ "$link" == down ]]; then
         [[ "$was" == down ]] || relink_log "${iface}: cable out or no address"
         [[ "$auto" -eq 1 ]] || ny_warn "${iface} has no link or no address: check the cable."
-        relink_state_put "$f" "link=down" "stuck=" "restart=${last}"
-        return 0
-    fi
-    if [[ "$was" == down || "$auto" -eq 0 ]]; then
+        if ! tsfb_active_for; then
+            relink_state_put "$f" "link=down" "stuck=" "restart=${last}"
+            return 0
+        fi
+    elif [[ "$was" == down || "$auto" -eq 0 ]]; then
         # Back on the wire: say hello to the server so it updates its entry
         # for this machine, and drop flows that died with the cable.
         [[ "$was" == down ]] && relink_log "${iface}: cable back; announcing this machine to ${host}"
@@ -698,11 +724,11 @@ relink_agent() {
     if ((ok)); then
         [[ -n "$stuck" ]] && relink_log "Kubernetes hears from this node again"
         [[ "$auto" -eq 1 ]] || ny_ok "This node reaches the server at ${host} and Kubernetes hears from it."
-        relink_state_put "$f" "link=up" "stuck=" "restart=${last}"
+        relink_state_put "$f" "link=${link}" "stuck=" "restart=${last}"
         return 0
     fi
     stuck="${stuck:-$now}"
-    relink_state_put "$f" "link=up" "stuck=${stuck}" "restart=${last}"
+    relink_state_put "$f" "link=${link}" "stuck=${stuck}" "restart=${last}"
     # Restart only when the server itself answers (so it's this side that's
     # stuck), it's been a while, and not too often.
     if ! relink_answers "$host" "$iface"; then
@@ -715,7 +741,7 @@ relink_agent() {
     relink_log "the server answers but Kubernetes hasn't heard from this node since $((now - stuck))s ago: restarting k3s-agent"
     ny_step "Restarting $(k3s_service_name) (the server answers, Kubernetes doesn't)"
     ny_run systemctl restart "$(k3s_service_name)" || ny_warn "Couldn't restart $(k3s_service_name)."
-    relink_state_put "$f" "link=up" "stuck=${stuck}" "restart=${now}"
+    relink_state_put "$f" "link=${link}" "stuck=${stuck}" "restart=${now}"
     return 0
 }
 
@@ -757,10 +783,52 @@ UNIT
 
 relink_watch_install_cmd() {
     ny_need_root
-    [[ $# -eq 0 ]] || ny_usage_error "Unexpected argument: $1"
+    local all=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --all) all=1; shift ;;
+            *) ny_usage_error "Unexpected argument: $1" ;;
+        esac
+    done
     ny_systemd_available || ny_die "This needs systemd." "" "$NY_E_PRECONDITION"
+    if ((all)); then
+        k3s_load_state
+        [[ "$K3S_ROLE" != agent ]] || ny_die "This machine is a worker; --all runs on the server." "" "$NY_E_PRECONDITION"
+        ny_need_kube
+    fi
     relink_watch_write
     ny_ok "Dropped nodes now reconnect by themselves (every ${RELINK_INTERVAL} s; see journalctl -t nodeyard-relink)."
+    if ((all)); then
+        relink_watch_install_workers
+    fi
+    return 0
+}
+
+# relink_watch_install_workers -- the same on every Ready worker, with a helper pod.
+relink_watch_install_workers() {
+    local n out
+    local -a skipped=()
+    relink_load_nodes || ny_die "Couldn't read the node list: is k3s running here?" "Check: sudo nodeyard doctor" "$NY_E_PRECONDITION"
+    for n in "${RL_NODES[@]}"; do
+        relink_is_self "$n" && continue
+        if [[ "${RL_READY[$n]}" != True ]]; then
+            skipped+=("$n")
+            continue
+        fi
+        if ny_simulating; then
+            ny_plan_add install "Install the reconnect timer on ${n} with a helper pod"
+            continue
+        fi
+        if out="$(cluster_node_sh "$n" relink-watch '/usr/local/bin/nodeyard relink-watch install 2>&1')"; then
+            ny_ok "${n}: the reconnect timer runs there too."
+        else
+            ny_warn "${n}: couldn't install it${out:+ ($(tail -n1 <<<"$out"))}. On ${n}: sudo nodeyard relink-watch install"
+        fi
+    done
+    if [[ "${#skipped[@]}" -gt 0 ]]; then
+        ny_warn "Not Ready, so not reached: $(ny_join ', ' "${skipped[@]}"). On each of them: sudo nodeyard relink-watch install"
+    fi
+    return 0
 }
 
 relink_watch_uninstall_cmd() {
@@ -770,6 +838,7 @@ relink_watch_uninstall_cmd() {
     ny_remove_file "$RELINK_TIMER"
     ny_remove_file "$RELINK_UNIT"
     ny_service_daemon_reload
+    tsfb_clear    # nothing would remove its redirects any more
     ny_simulating || rm -rf -- "${NY_STATE}/relink.lock" "${NY_STATE}/relink"
     ny_ok "Dropped nodes are no longer reconnected automatically (run 'nodeyard relink' when one goes missing)."
 }

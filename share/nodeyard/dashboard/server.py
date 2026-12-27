@@ -114,6 +114,7 @@ class Store:
         self.history = collections.deque(maxlen=HISTORY_POINTS)
         self.cond = threading.Condition()
         self.version = 0
+        self.state_hooks = []    # other features' notes on a fresh state (connections: the address in use): fn(state)
         self.alert_hooks = []    # other features' alerts (the service monitor, disk forecasts): fn() -> [alert]
         if hasattr(source, "seed_history"):
             self.history.extend(source.seed_history(HISTORY_POINTS, interval))
@@ -126,6 +127,11 @@ class Store:
                 state = self.source.collect()
                 if self.agents is not None:
                     self.agents.annotate(state)
+                for hook in self.state_hooks:
+                    try:
+                        hook(state)
+                    except Exception:  # one feature's notes never block the cluster's state
+                        pass
                 # (after the agents: the GPU's share of a loading model is read on the card)
                 kube.gpu_progress(state)
                 if hasattr(self.source, "load_eta"):

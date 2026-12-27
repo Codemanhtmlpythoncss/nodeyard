@@ -405,7 +405,7 @@
     const list = tg.targets || [], nodes = list.filter((t) => t.kind === "node"), net = list.filter((t) => t.kind === "tailnet"), me = list.filter((t) => t.kind === "server");
     const group = (title, items, empty) => html`<div class="tgroup"><div class="tgh">${title}</div>${items.length ? items.map(deviceRow) : html`<div class="faint small" style="padding:8px 2px">${empty}</div>`}</div>`;
     NY.freshHTML(host, card("Open a terminal", html`
-      <form id="t-open" class="row wrap" style="gap:8px;align-items:flex-end;margin-bottom:6px" onsubmit="return false"><label class="field-l grow" style="margin:0">Dashboard password, once more (then not again for 10 minutes)
+      <form id="t-open" class="row wrap" style="gap:8px;align-items:flex-end;margin-bottom:6px"><label class="field-l grow" style="margin:0">Dashboard password, once more (then not again for 10 minutes)
         <input class="input" type="password" id="t-pw" autocomplete="current-password" value="${T.pw}"></label>
         <button class="btn small" type="button" data-term="refresh">Refresh list</button>
         <button class="btn small" type="button" data-term="authorize-ssh" title="Install this server's SSH key on every Ready node's root account, so SSH to any node needs no password — even when the node is NotReady.">${T.busy === "authorize" ? "Setting up…" : "Set up password-free SSH"}</button></form>

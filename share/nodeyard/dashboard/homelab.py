@@ -897,7 +897,7 @@ class Homelab:
         snap = (self.store.snapshot()["state"] if self.store else None) or {}
         have = {s["target"] for s in self.cfg["services"]}
         control = next((n for n in snap.get("nodes", []) if any(r in ("control-plane", "master") for r in n.get("roles", []))), None)
-        host = (control or {}).get("internal_ip") or ""
+        host = (control or {}).get("address") or (control or {}).get("internal_ip") or ""
         out = []
         for ing in snap.get("ingresses", []):
             for h in ing.get("hosts", []) or []:

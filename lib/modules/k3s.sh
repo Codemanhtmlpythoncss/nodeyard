@@ -1205,6 +1205,7 @@ k3s_uninstall_cmd() {
     done
     ny_journal_undo_feature watchdog 1 || true
     ny_journal_undo_feature relink 1 || true
+    tsfb_clear
     ny_journal_undo_feature k3s || ny_warn "Some changes could not be undone automatically (see above)."
     local self
     self="$(ny_self_name)"

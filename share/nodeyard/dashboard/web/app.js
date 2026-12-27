@@ -63,12 +63,17 @@
     // Ready=Unknown means the control plane hasn't heard from the node (NodeStatusUnknown) — e.g. right
     // after the control node restarts, or a network blip. That is NOT the same as the node being down, so
     // it shows amber "Status unknown", not red "Not ready". A node actively reporting NotReady (Ready=False)
-    // stays red. "Checking in"/"Recovering" cover the first 60s of any change.
+    // stays red. "Checking in"/"Recovering" cover the first 60s of any change. When the connection checks
+    // (connections.py) have tried the machine itself, say what they found instead of "unknown".
     const unknown = !n.ready && n.ready_status === "Unknown";
     const checking = !n.ready && recent, recovering = !!n.ready && recent;
-    return { label: checking ? "Checking in" : recovering ? "Recovering" : n.ready ? "Ready" : unknown ? "Status unknown" : "Not ready",
-      cls: checking || recovering || unknown ? "warn" : n.ready ? "good" : "bad", checking, recovering, recent, unknown };
+    const up = unknown && /^(both|lan|tailscale|partial)$/.test(n.reach || ""), off = unknown && n.reach === "unreachable";
+    return { label: checking ? "Checking in" : recovering ? "Recovering" : n.ready ? "Ready" : up ? "Up, not reporting" : off ? "Offline" : unknown ? "Status unknown" : "Not ready",
+      cls: checking || recovering || (unknown && !off) ? "warn" : n.ready ? "good" : "bad", checking, recovering, recent, unknown, up, off };
   };
+  // The address nodeyard uses for a node (connections.py): the one you typed, else the one its agent answered on.
+  const nodeAddr = (n) => n.address || n.internal_ip || "";
+  const viaChip = (n) => (n.ready && n.server_path === "tailscale" ? html`<span class="chip accent" title="Its local network can't reach the server, so nodeyard sends its cluster traffic over Tailscale">via Tailscale</span>` : "");
   const statusClass = (s) => (/^(Running|Succeeded|Completed|Ready|Bound|Normal)$/.test(s) ? "good" : /^(Pending|ContainerCreating|PodInitializing|Terminating|Init:|Released|Available)/.test(s) ? "warn" : "bad");
   const chip = (text, cls) => html`<span class="chip ${cls || ""}">${text}</span>`;
   const statusChip = (s) => chip(s, statusClass(s));
@@ -92,10 +97,16 @@
     if (r.status === 401) { await onUnauthorized(); throw new Error("sign in"); }
     return r.json();
   }
+  // A change that got no answer. Pages that don't catch it still tell the person: a control must never look saved when
+  // the server didn't hear about it.
+  const noAnswer = () => Object.assign(new Error("Couldn't reach the dashboard server, so this may not be saved. Try again."), { noAnswer: true });
+  window.addEventListener("unhandledrejection", (e) => { if (e.reason && e.reason.noAnswer) { e.preventDefault(); toast(e.reason.message); } });
   async function postJSON(url, body) {
-    const r = await fetch(url, { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json", "X-Nodeyard": "1" }, body: JSON.stringify(body || {}) });
+    let r;
+    try { r = await fetch(url, { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json", "X-Nodeyard": "1" }, body: JSON.stringify(body || {}) }); }
+    catch (e) { throw noAnswer(); }
     if (r.status === 401) { await onUnauthorized(); throw new Error("sign in"); }
-    return r.json();
+    try { return await r.json(); } catch (e) { throw noAnswer(); }
   }
   function derive() {
     const d = S.d;
@@ -331,9 +342,9 @@
 
       setHTML($("#ov-nc"), html`${d.nodes.length}`);
       setHTML($("#ov-nodes"), d.nodes.map((n) => { const health = nodeState(n); return html`<div class="card node" data-open="node:${n.name}">
-        <div class="head"><i class="dot ${health.cls}"></i><span class="name">${n.name}</span><span class="grow"></span><span class="ip copy" data-copy="${n.internal_ip}">${n.internal_ip}</span></div>
+        <div class="head"><i class="dot ${health.cls}"></i><span class="name">${n.name}</span><span class="grow"></span><span class="ip copy" data-copy="${nodeAddr(n)}">${nodeAddr(n)}</span></div>
         <div class="muted" style="font-size:12.5px">${n.os}</div>
-        <div class="tags">${n.roles.map((r) => chip(r, /control-plane|master|etcd/.test(r) ? "accent" : ""))}${chip(n.arch)}${health.recent || !n.ready ? chip(health.label, health.cls) : ""}${n.unschedulable ? chip("cordoned", "warn") : ""}</div>
+        <div class="tags">${n.roles.map((r) => chip(r, /control-plane|master|etcd/.test(r) ? "accent" : ""))}${chip(n.arch)}${health.recent || !n.ready ? chip(health.label, health.cls) : ""}${viaChip(n)}${n.unschedulable ? chip("cordoned", "warn") : ""}</div>
         ${metric("CPU", frac(n.cpu_used, n.cpu_cores), cpuText(n))}${metric(NY.gpuMem(n) ? "RAM + VRAM" : "RAM", NY.memFrac(n), memText(n))}${n.disk_total ? metric("Disk", frac(n.disk_used, n.disk_total), fmt.bytes(n.disk_used, 0) + " / " + fmt.bytes(n.disk_total, 0)) : ""}
         <div class="foot"><span>${n.pods_running}/${n.pods_capacity} pods${n.hw && n.hw.temp_c != null ? " · " + fmt.temp(n.hw.temp_c) : ""}${n.hw && n.hw.freq_mhz ? " · " + fmt.mhz(n.hw.freq_mhz) : ""}</span><span>↓ ${fmt.rate(n.net_rx_rate)} · ↑ ${fmt.rate(n.net_tx_rate)}</span></div></div>`; }));
 
@@ -396,9 +407,9 @@
         ${cap("Pod slots", t.pods_running, fmt.num(t.pods_capacity), frac(t.pods_running, t.pods_capacity), plural(t.pods, "pod") + " scheduled")}</div></div>`);
       const cols = [
         { k: "name", t: "Node", v: (n) => n.name, r: (n) => html`<b>${n.name}</b>` },
-        { k: "status", t: "Status", v: (n) => n.status, r: (n) => html`${statusChip(n.status)}${n.unschedulable ? chip("cordoned", "warn") : ""}` },
+        { k: "status", t: "Status", v: (n) => n.status, r: (n) => { const h = nodeState(n); return html`${chip(h.label, h.cls)}${viaChip(n)}${n.unschedulable ? chip("cordoned", "warn") : ""}`; } },
         { k: "roles", t: "Roles", v: (n) => n.roles.join(), r: (n) => html`${n.roles.map((r) => chip(r, /control-plane|master|etcd/.test(r) ? "accent" : ""))}` },
-        { k: "ip", t: "IP address", cls: "mono", v: (n) => n.internal_ip.split(".").map((x) => x.padStart(3, "0")).join("."), r: (n) => ip(n.internal_ip) },
+        { k: "ip", t: "IP address", cls: "mono", v: (n) => nodeAddr(n).split(".").map((x) => x.padStart(3, "0")).join("."), r: (n) => html`${ip(nodeAddr(n))}${nodeAddr(n) !== n.internal_ip ? html`<div class="sub">Kubernetes: ${n.internal_ip}</div>` : ""}` },
         { k: "cpu", t: "CPU", cls: "barcell", v: (n) => frac(n.cpu_used, n.cpu_cores), r: (n) => html`${bar(frac(n.cpu_used, n.cpu_cores))}<small>${cpuText(n)}</small>` },
         { k: "mem", t: "Memory", cls: "barcell", v: (n) => NY.memFrac(n), r: (n) => html`${bar(NY.memFrac(n))}<small>${memText(n)}</small>` },
         { k: "disk", t: "Disk", cls: "barcell", v: (n) => frac(n.disk_used, n.disk_total), r: (n) => (n.disk_total ? html`${bar(frac(n.disk_used, n.disk_total))}<small>${fmt.bytes(n.disk_used, 0)} / ${fmt.bytes(n.disk_total, 0)}</small>` : "–") },
@@ -589,7 +600,7 @@
     S.d.services.forEach((s) => {
       if (!s.node_ports.length && s.type !== "LoadBalancer") return;
       const urls = [];
-      s.node_ports.forEach((np) => S.d.nodes.forEach((n) => urls.push({ url: n.internal_ip + ":" + np, node: n.name })));
+      s.node_ports.forEach((np) => S.d.nodes.forEach((n) => urls.push({ url: nodeAddr(n) + ":" + np, node: n.name })));
       out.push({ s, urls });
     });
     return out;
@@ -622,7 +633,7 @@
       const traffic = d.nodes.map((n) => html`<div class="metric" style="grid-template-columns:70px 1fr auto"><span class="k">${n.name}</span>${bar(((n.net_rx_rate || 0) + (n.net_tx_rate || 0)) / Math.max(...d.nodes.map((x) => (x.net_rx_rate || 0) + (x.net_tx_rate || 0)), 1), "")}<span class="v" style="min-width:150px;font-size:12px">↓ ${fmt.rate(n.net_rx_rate)} ↑ ${fmt.rate(n.net_tx_rate)}</span></div>`);
       setHTML($("#nw-top"), html`
         ${card("Cluster addressing", html`${kvl("API server", ip(c.api_server ? c.api_server.replace(/^https?:\/\//, "") : ""))}${kvl("Pod network", ip(c.pod_cidr))}${kvl("Service network", ip(c.service_cidr))}${kvl("Nodes", d.nodes.length)}${kvl("Services", d.services.length)}${kvl("Ingress hosts", d.ingresses.reduce((s, i) => s + i.hosts.length, 0))}`)}
-        ${card("Node addresses", d.nodes.map((n) => { const health = nodeState(n); return html`<div class="row" style="padding:7px 0;border-bottom:1px solid var(--line);cursor:pointer" data-open="node:${n.name}"><i class="dot ${health.cls}"></i><b>${n.name}</b><span class="grow"></span>${health.recent || !n.ready ? chip(health.label, health.cls) : ""}${ip(n.internal_ip)}${n.external_ip ? ip(n.external_ip) : ""}</div>`; }))}
+        ${card("Node addresses", d.nodes.map((n) => { const health = nodeState(n); return html`<div class="row" style="padding:7px 0;border-bottom:1px solid var(--line);cursor:pointer" data-open="node:${n.name}"><i class="dot ${health.cls}"></i><b>${n.name}</b><span class="grow"></span>${health.recent || !n.ready ? chip(health.label, health.cls) : ""}${viaChip(n)}${ip(nodeAddr(n))}${n.external_ip ? ip(n.external_ip) : ""}</div>`; }))}
         ${card("Throughput", traffic, html`↓ ${fmt.rate(t.net_rx_rate)} · ↑ ${fmt.rate(t.net_tx_rate)}`)}`);
 
       const reach = reachable(), hosts = d.ingresses.filter((i) => i.hosts.length);
@@ -858,7 +869,7 @@
               { k: "where", t: "Belongs to", v: (p) => p.group.name || p.group.kind, r: (p) => whereChip(p.group) },
               { k: "mem", t: "Memory", cls: "num", v: (p) => p.rss, r: (p) => fmt.bytes(p.rss) }, { k: "cpu", t: "CPU", cls: "num", v: (p) => p.cpu, r: (p) => p.cpu.toFixed(1) + "%" },
             ], S.agents.nodes[n.name].processes.slice(0, 10), { k: "mem", dir: -1, empty: "No data" })}</div>` : ""}` : ""}
-          ${sub("Details")}${kv([["Status", statusChip(n.status)], ["Roles", n.roles.join(", ")], ["Internal IP", ip(n.internal_ip)], ["External IP", n.external_ip ? ip(n.external_ip) : ""], ["Pod range", ip(n.pod_cidr)],
+          ${sub("Details")}${kv([["Status", html`${chip(health.label, health.cls)}${viaChip(n)}`], ["Roles", n.roles.join(", ")], ["Address in use", html`${ip(nodeAddr(n))}${n.address_typed ? chip("typed", "accent") : n.address_path === "tailscale" ? chip("Tailscale") : ""}`], ["Internal IP", ip(n.internal_ip)], ["Tailscale IP", n.tailscale_ip ? ip(n.tailscale_ip) : ""], ["External IP", n.external_ip ? ip(n.external_ip) : ""], ["Pod range", ip(n.pod_cidr)],
             ["Kernel", n.kernel], ["Container runtime", n.runtime], ["Kubelet", n.kubelet], ["Allocatable", fmt.num(n.allocatable.cpu) + " cores · " + fmt.bytes(n.allocatable.memory) + " · " + n.allocatable.pods + " pods"],
             ["Network", "↓ " + fmt.rate(n.net_rx_rate) + " · ↑ " + fmt.rate(n.net_tx_rate)], ["Traffic since boot", n.net_rx != null ? "↓ " + fmt.bytes(n.net_rx) + " · ↑ " + fmt.bytes(n.net_tx) : ""], ["Images cached", n.images], ["Joined", ago(n.created) + " ago"], ["Kubelet up", n.kubelet_start ? ago(n.kubelet_start) : ""]])}
           ${sub("Conditions")}${chips(Object.fromEntries(Object.entries(n.conditions).map(([k, v]) => [k, v])))}${sub("Taints")}${n.taints.length ? html`<div class="row wrap" style="gap:6px">${n.taints.map((x) => chip(x, "warn"))}</div>` : html`<span class="faint">none</span>`}
@@ -889,7 +900,7 @@
         head = html`<div class="grow"><h2>${s.name}</h2><div class="sub">Service · ${s.namespace}</div></div>${chip(s.type, "violet")}${closeBtn}`;
         const sel = Object.entries(s.selector || {}), pods = sel.length ? S.d.pods.filter((p) => p.namespace === ns && sel.every(([k, v]) => p.labels[k] === v)) : [];
         main = html`${kv([["Type", s.type], ["Cluster IP", ip(s.cluster_ip)], ["External IPs", s.external_ips.length ? s.external_ips.join(", ") : ""], ["Ports", s.ports.join(", ")], ["Endpoints", s.endpoints], ["Age", ago(s.created)]])}
-          ${s.node_ports.length ? html`${sub("Reach it on your network")}<div class="urls">${s.node_ports.flatMap((np) => S.d.nodes.map((n) => html`<span class="chip btnlike" data-copy="${n.internal_ip}:${np}"><span class="mono">${n.internal_ip}:${np}</span></span>`))}</div>` : ""}
+          ${s.node_ports.length ? html`${sub("Reach it on your network")}<div class="urls">${s.node_ports.flatMap((np) => S.d.nodes.map((n) => html`<span class="chip btnlike" data-copy="${nodeAddr(n)}:${np}"><span class="mono">${nodeAddr(n)}:${np}</span></span>`))}</div>` : ""}
           ${sub("Selector")}${chips(s.selector)}${sub("Pods behind it (" + pods.length + ")")}<div class="row wrap" style="gap:6px">${pods.map((p) => html`<span class="chip btnlike" data-open="pod:${p.namespace}/${p.name}">${p.name} ${statusChip(p.status)}</span>`)}</div>`;
       }
     } else notFound = true;
@@ -1135,7 +1146,7 @@
     const items = [];
     VIEWS.forEach((v) => items.push({ label: v.label, sub: v.sub, kind: "page", run: () => go(v.id), hay: v.label.toLowerCase() }));
     if (S.d) {
-      S.d.nodes.forEach((n) => items.push({ label: n.name, sub: n.internal_ip + " · " + n.os, kind: "node", run: () => openDrawer("node:" + n.name), hay: (n.name + " " + n.internal_ip + " " + n.addresses.map((a) => a.address).join(" ")).toLowerCase() }));
+      S.d.nodes.forEach((n) => items.push({ label: n.name, sub: nodeAddr(n) + " · " + n.os, kind: "node", run: () => openDrawer("node:" + n.name), hay: (n.name + " " + nodeAddr(n) + " " + n.internal_ip + " " + n.addresses.map((a) => a.address).join(" ")).toLowerCase() }));
       S.d.workloads.forEach((w) => items.push({ label: w.name, sub: w.kind + " · " + w.namespace, kind: "workload", run: () => openDrawer("wl:" + w.namespace + "/" + w.name), hay: (w.name + " " + w.namespace + " " + w.images.join(" ")).toLowerCase() }));
       S.d.services.forEach((s) => items.push({ label: s.name, sub: s.cluster_ip + " · " + s.namespace, kind: "service", run: () => openDrawer("svc:" + s.namespace + "/" + s.name), hay: (s.name + " " + s.namespace + " " + s.cluster_ip + " " + s.external_ips.join(" ") + " " + s.node_ports.join(" ")).toLowerCase() }));
       S.d.pods.forEach((p) => items.push({ label: p.name, sub: p.namespace + " · " + (p.ip || p.status), kind: "pod", run: () => openDrawer("pod:" + p.namespace + "/" + p.name), hay: (p.name + " " + p.namespace + " " + p.ip + " " + p.node).toLowerCase() }));
@@ -1220,7 +1231,7 @@
     const reachText = (name) => { const r = FIX.reach[String(name).toLowerCase()]; return (r === "both" || r === "lan" || r === "tailscale") ? "answers (online)" : r === "partial" ? "up, agent not answering" : r === "unreachable" ? "no answer (offline)" : "not tested"; };
     const nodeRow = (n) => { const st = nodeState(n); return html`<div class="fix-row"><div class="grow"><b>${n.name} — ${st.label}</b>
       <div class="muted small">Reachability: ${reachText(n.name)}.</div>
-      <div class="faint small">${st.unknown ? "The control plane hasn't heard from it. If its network cable was unplugged and plugged back in, Reconnect brings it back without a reboot. If it's offline for good, remove it." : "The node itself reports NotReady — open it for the exact condition (memory, disk, kubelet), or try Reconnect if it lost its network for a moment."}</div></div>
+      <div class="faint small">${st.up ? "The machine answers, but Kubernetes can't hear it. On that machine, run “sudo nodeyard relink-watch install” once: it then finds its way back by itself, over Tailscale when your own network doesn't work." : st.off ? "It doesn't answer on Wi-Fi/LAN or Tailscale. Check its power and network. If it's gone for good, remove it." : st.unknown ? "The control plane hasn't heard from it. If its network cable was unplugged and plugged back in, Reconnect brings it back without a reboot. If it's offline for good, remove it." : "The node itself reports NotReady — open it for the exact condition (memory, disk, kubelet), or try Reconnect if it lost its network for a moment."}</div></div>
       ${chip(st.label, st.cls)}<button class="btn small" data-node-relink="${n.name}" title="Clear this server's old network entries for it and bring it back without rebooting anything">Reconnect</button><button class="btn small danger" data-node-remove="${n.name}">Remove node…</button></div>`; };
     const checkRow = (c) => html`<div class="fix-row"><div class="grow"><b>${isBad(c) ? "✗ " : "⚠ "}${c.title}</b>${c.detail ? html`<div class="muted small">${c.detail}</div>` : ""}
       ${c.fix ? html`<div class="faint small">Fix: ${c.fix}</div>` : html`<div class="faint small">Needs a manual change — no automatic fix.</div>`}</div>

@@ -150,7 +150,7 @@
     else if (act === "edit") { A.editing = id; render(); }
     else if (act === "delete") {
       if (!confirm("Delete this API?")) return;
-      const r = await postJSON("/api/apis/delete", { id }); if (r.ok) { await load(); A.editing = null; render(); toast("Deleted."); }
+      const r = await postJSON("/api/apis/delete", { id }); if (r.ok) { await load(); A.editing = null; render(); toast("Deleted."); } else toast(r.error || "Couldn't delete it.");
     } else if (act === "save") {
       const body = collect(); if (!body) return;
       if (!body.name || !body.base) { toast("Give it a name and a base URL."); return; }

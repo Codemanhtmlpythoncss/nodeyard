@@ -65,6 +65,15 @@ def alerts(state):
                 add("info", "%s briefly stopped reporting" % n["name"],
                     "%s Kubernetes has reported this for %d seconds and is checking whether it continues." % (detail, int(down_for)),
                     "node", n["name"])
+            elif n.get("ready_status") == "Unknown" and n.get("reach") in ("both", "lan", "tailscale", "partial"):
+                # connections.py reaches the machine itself: only its line to Kubernetes is cut
+                add("warning", "%s is up, but Kubernetes can't hear it" % n["name"],
+                    "The machine answers%s, but its kubelet can't reach this server. If this lasts, run `sudo nodeyard relink-watch install` on it: it then reconnects by itself, over Tailscale when your own network doesn't work." % (
+                        " over Tailscale" if n["reach"] == "tailscale" else (" on " + n["address"]) if n.get("address") else ""),
+                    "node", n["name"])
+            elif n.get("ready_status") == "Unknown" and n.get("reach") == "unreachable":
+                add("warning", "%s is offline" % n["name"],
+                    "%s The machine doesn't answer on Wi-Fi/LAN or Tailscale either: it is probably off or has no network." % detail, "node", n["name"])
             elif n.get("ready_status") == "Unknown":
                 # NodeStatusUnknown: the control plane hasn't heard from the kubelet. The machine may be up
                 # but unreachable (a control-node restart or network blip) or actually down — we don't know.

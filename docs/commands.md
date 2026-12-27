@@ -71,7 +71,8 @@ done, 10 needs confirmation (re-run with `--yes`), 130 cancelled.
 | `firewall status\|open\|disable` | The host firewall |
 | `watchdog-install --master A`, `watchdog-uninstall`, `promote` | Control-plane watchdog |
 | `relink [NODE...] [--no-restart] [--no-link-reset]` | Bring back nodes that dropped off (e.g. cable unplugged and plugged in) without a reboot |
-| `relink-watch install\|uninstall` | Do that by itself every 20 s (installed with k3s) |
+| `relink-watch install [--all]\|uninstall` | Do that by itself every 20 s (installed with k3s); `--all`, on the server, sets it up on every Ready node |
+| `tailscale-fallback status\|on\|off` | Reach a node over Tailscale while its LAN address doesn't answer (on by default) |
 
 ## Backups and updates
 

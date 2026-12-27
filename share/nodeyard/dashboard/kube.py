@@ -534,6 +534,7 @@ class KubeSource:
         external = next((a["address"] for a in addrs if a["type"] == "ExternalIP"), "")
         cap, alloc = st.get("capacity", {}), st.get("allocatable", {})
         labels = meta.get("labels") or {}
+        notes = meta.get("annotations") or {}
         roles = sorted(k.split("/", 1)[1] for k in labels if k.startswith("node-role.kubernetes.io/")) or ["worker"]
         summ = summaries.get(name, {})
         snode = summ.get("node", {})
@@ -578,7 +579,10 @@ class KubeSource:
             # control node restarts, or a network blip — which is NOT the same as the node being down), "" (new).
             "ready_status": conds.get("Ready", ""),
             "status": "Ready" if conds.get("Ready") == "True" else ("Unknown" if conds.get("Ready") == "Unknown" else "NotReady"),
-            "disk_limit": (meta.get("annotations") or {}).get("nodeyard/disk-limit-gib") or None,
+            "disk_limit": notes.get("nodeyard/disk-limit-gib") or None,
+            # the machine's own report (lib/modules/tsfallback.sh): its Tailscale address, and how it reaches the server
+            "tailscale_ip": notes.get("nodeyard/tailscale-ip") or "",
+            "server_path": notes.get("nodeyard/server-path") if notes.get("nodeyard/server-path") in ("lan", "tailscale") else "",
             "roles": roles, "internal_ip": internal, "external_ip": external, "addresses": addrs,
             "os": info.get("osImage", ""), "kernel": info.get("kernelVersion", ""), "arch": info.get("architecture", ""),
             "machine_id": info.get("machineID", ""), "system_uuid": info.get("systemUUID", ""),

@@ -1362,7 +1362,7 @@
   function unloadChat(id) {
     if (A.stream && A.stream.chat === id) A.stream.ctrl.abort();
     A.loaded.delete(id); renderChatList();
-    postJSON("/api/ai/agent/reset", { chat: id }).then(() => { toast("Chat unloaded. Its messages are kept."); refreshLoaded(); }).catch(() => toast("Could not unload that chat."));
+    postJSON("/api/ai/agent/reset", { chat: id }).then((r) => { toast(r.ok ? "Chat unloaded. Its messages are kept." : r.error || "Could not unload that chat."); refreshLoaded(); }).catch(() => { toast("Could not unload that chat."); refreshLoaded(); });
   }
   setInterval(() => { if (!document.hidden && $("#chat-list")) refreshLoaded(); }, 20000);
   setTimeout(() => { if ($("#chat-list")) refreshLoaded(); }, 1500);
@@ -2513,7 +2513,7 @@
     if (a === "new-chat") { newChat(); buildChat(); }
     else if (a === "open-chat") { A.cur = el.dataset.id; saveChats(); buildChat(); }
     else if (a === "unload-chat") { e.stopPropagation(); unloadChat(el.dataset.id); }
-    else if (a === "del-chat") { e.stopPropagation(); const gone = A.chats.find((x) => x.id === el.dataset.id); if (gone && gone.remote) postJSON("/api/v1/chats/delete", { id: gone.remote.id }).catch(() => {}); postJSON("/api/ai/agent/reset", { chat: el.dataset.id }).catch(() => {});  /* close its AI helper too, so it doesn't hold a slot */ A.chats = A.chats.filter((x) => x.id !== el.dataset.id); if (A.cur === el.dataset.id) A.cur = (A.chats[0] || {}).id || ""; saveChats(); buildChat(); }
+    else if (a === "del-chat") { e.stopPropagation(); const gone = A.chats.find((x) => x.id === el.dataset.id); if (gone && gone.remote) postJSON("/api/v1/chats/delete", { id: gone.remote.id }).then((r) => { if (!r.ok) throw new Error(r.error); }).catch((err) => toast("The server still has this chat, so it will come back: " + (err.message || "it couldn't be deleted."))); postJSON("/api/ai/agent/reset", { chat: el.dataset.id }).catch(() => {});  /* close its AI helper too, so it doesn't hold a slot */ A.chats = A.chats.filter((x) => x.id !== el.dataset.id); if (A.cur === el.dataset.id) A.cur = (A.chats[0] || {}).id || ""; saveChats(); buildChat(); }
     else if (a === "clear-chat" && c) { if (TALK.on) talkEnd(); stopReading(); if (A.stream) A.stream.ctrl.abort(); postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {}); c.messages = []; c.summary = ""; c.summaryUpTo = 0; c.title = "New chat"; saveChats(); renderThread(); renderChatList(); refreshChat(); }
     else if (a === "compress-now" && c) { compressChat(c, { manual: true }); }
     else if (a === "agent-allow" || a === "agent-always" || a === "agent-deny") { agentReply(c, a); }

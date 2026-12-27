@@ -1853,11 +1853,12 @@
     else if (act === "pk-add") { await addToPlaylist(t.dataset.id, M.addTrack); closeAddPicker(); renderTab(); }
     else if (act === "pk-new") {
       const name = ($("#pk-new").value || "").trim(); const r = await postJSON("/api/music/playlist", { action: "create", name });
-      if (r.ok) { M.playlists = r.playlists || []; await addToPlaylist(r.id, M.addTrack); } closeAddPicker(); renderTab();
+      if (!r.ok) { toast(r.error || "Couldn't make the playlist."); return; }
+      M.playlists = r.playlists || []; await addToPlaylist(r.id, M.addTrack); closeAddPicker(); renderTab();
     }
     else if (act === "pl-create") {
       const name = ($('[data-music="pl-new"]').value || "").trim();
-      const r = await postJSON("/api/music/playlist", { action: "create", name }); if (r.ok) { M.playlists = r.playlists || []; renderTab(); }
+      const r = await postJSON("/api/music/playlist", { action: "create", name }); if (r.ok) { M.playlists = r.playlists || []; renderTab(); } else toast(r.error || "Couldn't make the playlist.");
     }
     else if (act === "pl-open") await openPlaylist(t.dataset.id);
     else if (act === "pl-back") { M.openPl = null; renderTab(); }
@@ -1865,17 +1866,17 @@
     else if (act === "pl-rename") {
       const name = prompt("Rename playlist", (M.openPl || {}).name || ""); if (name == null) return;
       const r = await postJSON("/api/music/playlist", { action: "rename", id: t.dataset.id, name });
-      if (r.ok) { M.playlists = r.playlists || []; if (M.openPl) M.openPl.name = name; renderTab(); }
+      if (r.ok) { M.playlists = r.playlists || []; if (M.openPl) M.openPl.name = name; renderTab(); } else toast(r.error || "Couldn't rename the playlist.");
     }
     else if (act === "pl-delete") {
       if (!confirm("Delete this playlist?")) return;
       const r = await postJSON("/api/music/playlist", { action: "delete", id: t.dataset.id });
-      if (r.ok) { M.playlists = r.playlists || []; M.openPl = null; renderTab(); }
+      if (r.ok) { M.playlists = r.playlists || []; M.openPl = null; renderTab(); } else toast(r.error || "Couldn't delete the playlist.");
     }
     else if (act === "pl-remove") {
       if (!M.openPl) return;
       const r = await postJSON("/api/music/playlist", { action: "remove", id: M.openPl.id, index: +t.dataset.i });
-      if (r.ok) { M.playlists = r.playlists || []; await openPlaylist(M.openPl.id); }
+      if (r.ok) { M.playlists = r.playlists || []; await openPlaylist(M.openPl.id); } else toast(r.error || "Couldn't take that track out.");
     }
     else if (act === "fw-test") {
       const out = $("#fw-test-out"); if (out) out.textContent = "Testing…";
@@ -1990,8 +1991,8 @@
     else if (t.dataset.music === "dj-voice") { M.dj.voice = t.value; saveDJ(); renderTab(); }
     else if (t.dataset.music === "dj-between") { M.dj.between = t.checked; saveDJ(); }
     else if (t.dataset.music === "dj-speak") { M.dj.speak = t.checked; saveDJ(); if (!t.checked) stopDJVoice(); }
-    else if (t.dataset.music === "fw-toggle") { const r = await postJSON("/api/music/config", { forward_enabled: t.checked }); if (r.ok) { await load(); renderTab(); } }
-    else if (t.dataset.music === "fw-source") { await postJSON("/api/music/config", { forward_source: t.value }); await load(); renderTab(); }
+    else if (t.dataset.music === "fw-toggle") { const r = await postJSON("/api/music/config", { forward_enabled: t.checked }); if (!r.ok) toast(r.error || "Couldn't change that."); await load(); renderTab(); }
+    else if (t.dataset.music === "fw-source") { const r = await postJSON("/api/music/config", { forward_source: t.value }); if (!r.ok) toast(r.error || "Couldn't change the source."); await load(); renderTab(); }
     else if (t.dataset.music === "lib-file") {
       // Snapshot before clearing the input: clearing it can empty its FileList, and reset lets you pick the same song again.
       const files = Array.from(t.files || []);
