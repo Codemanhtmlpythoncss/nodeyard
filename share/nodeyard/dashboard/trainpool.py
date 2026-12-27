@@ -23,7 +23,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 JOBS_DIR = os.path.join(os.path.dirname(HERE), "jobs")
 WORKER = os.path.join(JOBS_DIR, "trainworker.py")
-CODE_FILES = ("trainworker.py", "train_bpe_gpt_torch.py", "bpe_tokenizer.py", "sampling.py", "lr_governor.py", "training_data.py")
+CODE_FILES = ("trainworker.py", "train_bpe_gpt_torch.py", "finetune_lora.py", "bpe_tokenizer.py", "sampling.py", "lr_governor.py", "training_data.py")
 NS = "nodeyard-train"
 IMAGE = "python:3.12-slim"
 PORT = 9096

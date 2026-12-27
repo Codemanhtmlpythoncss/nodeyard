@@ -14,6 +14,7 @@ The dashboard talks to it over HTTP with a shared token (Authorization: Bearer <
   POST /pull {url, path, dest, version}   fetch a file from another worker (machines swap weights directly)
   POST /delete {path}
   POST /train {model, data, options}   start training (one job at a time); GET /log?id=&offset= reads its output
+  POST /finetune {model, options}      LoRA chat fine-tune (finetune_lora.py): the base model and datasets download here
   POST /stop                           ask the trainer to finish its step, save and exit
   POST /pause                          ask the trainer to finish its step, save its exact state (paused.pt/json) and exit
   POST /run {cmd, model, options|parts}   generate, explain or average, and wait for the output
@@ -41,6 +42,8 @@ import uuid
 
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,119}$")
 TRAINER = "train_bpe_gpt_torch.py"
+FINETUNER = "finetune_lora.py"
+FINETUNE_FORBIDDEN = ("--out", "--cache", "--deps", "--in-venv")
 FORBIDDEN_OPTIONS = ("--app-data", "--data-file", "--result-file", "--out", "--part")
 CHUNK = 1024 * 1024
 LOG_READ_MAX = 256 * 1024
@@ -297,6 +300,30 @@ class Worker:
                     pass
             return {"id": jid}
 
+    def finetune(self, body):
+        """LoRA chat fine-tune. Everything it needs (packages, base model, datasets) is downloaded on this machine."""
+        options = self.check_options(body.get("options") or [])
+        for o in options:
+            if o.split("=")[0] in FINETUNE_FORBIDDEN:
+                raise ValueError("%s is set by the worker" % o)
+        with self.lock:
+            if self.running():
+                raise RuntimeError("busy")
+            if self.deps.get("state") != "ready":
+                raise RuntimeError("PyTorch isn't ready on this machine yet")
+            mdir = self.resolve("models/" + str(body.get("model")))
+            os.makedirs(mdir, exist_ok=True)
+            args = [self.python, "-u", os.path.join(self.code, FINETUNER), "--out", mdir,
+                    "--cache", os.path.join(self.root, "hf-cache"), "--deps", os.path.join(self.root, "pydeps")] + options
+            jid = uuid.uuid4().hex[:12]
+            log_path = os.path.join(self.logs_dir, "job-%s.log" % jid)
+            with open(log_path, "ab") as log:
+                self.proc = subprocess.Popen(args, cwd=self.code, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                             env=self.env(), start_new_session=True)
+            self.job = {"id": jid, "model": body.get("model"), "log": log_path, "started": time.time(), "code": None, "ended": None}
+            threading.Thread(target=self._wait, args=(self.proc, jid), daemon=True).start()
+            return {"id": jid}
+
     def _wait(self, proc, jid):
         code = proc.wait()
         if self.job.get("id") == jid:
@@ -519,6 +546,8 @@ def make_handler(w, token):
                 b = self.body()
                 if path == "/train":
                     self.send(200, w.train(b))
+                elif path == "/finetune":
+                    self.send(200, w.finetune(b))
                 elif path == "/stop":
                     self.send(200, w.stop())
                 elif path == "/pause":
