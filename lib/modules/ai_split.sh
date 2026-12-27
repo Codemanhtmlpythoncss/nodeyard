@@ -437,7 +437,7 @@ SPLIT_RES_MAIN=1024   # extra on the main node: KV cache + prompt cache
 SPLIT_WORK=256        # compute buffers each RPC server allocates
 split_plan() {
     local size_mib=$((SPLIT_SIZE / 1048576))
-    local -a names=() avails=() cpus=() cps=() reserves=() frees=() disks=() bws=() vrams=()
+    local -a names=() avails=() cpus=() cps=() reserves=() frees=() disks=() bws=() vrams=() totals=()
     local name cap used cpu cp arch ready disk vram reserve avail ov
 
     while IFS='|' read -r name cap used cpu cp arch ready disk vram; do
@@ -477,6 +477,7 @@ split_plan() {
         cps+=("$cp")
         reserves+=("$reserve")
         frees+=("$((cap - used))")
+        totals+=("$cap")
         disks+=("${disk:-0}")
         bws+=("$(split_node_speed "${cpu%%m*}" "$arch")")
         vrams+=("${vram:-0}")
@@ -533,8 +534,10 @@ split_plan() {
     # place for layers: much faster than any CPU, and no network hop (it is local).
     local gi=${#names[@]} gpu_avail=0
     PLAN_GPU_SHARE=0
+    PLAN_GPU_TOTAL=0
     if [[ "${SPLIT_NO_GPU:-0}" -ne 1 && "${vrams[best]:-0}" =~ ^[0-9]+$ ]] && ((vrams[best] > SPLIT_GPU_RESERVE + 512)); then
         gpu_avail=$((vrams[best] - SPLIT_GPU_RESERVE))
+        PLAN_GPU_TOTAL="${vrams[best]}"
     fi
     result="$(
         {
@@ -559,6 +562,7 @@ split_plan() {
     PLAN_CPU=()
     PLAN_CP=()
     PLAN_FREE=()
+    PLAN_TOTAL=()
     PLAN_RESERVE=()
     PLAN_LEFT_OUT=()
     PLAN_CACHE_OFF=()
@@ -581,6 +585,7 @@ split_plan() {
         PLAN_CPU+=("${cpus[i]}")
         PLAN_CP+=("${cps[i]}")
         PLAN_FREE+=("${frees[i]}")
+        PLAN_TOTAL+=("${totals[i]}")
         PLAN_RESERVE+=("${reserves[i]}")
     done
     PLAN_MAIN_DISK="${disks[best]}"
@@ -696,6 +701,7 @@ split_header_active_fraction() {
 SPLIT_HOP_MS="${NODEYARD_SPLIT_HOP_MS:-40}"
 SPLIT_GPU_BW="${NODEYARD_SPLIT_GPU_BW:-80}" # GB/s a small NVIDIA card reaches (GTX 1050 Ti: 112 on paper)
 SPLIT_GPU_RESERVE=1024                      # MiB of video memory kept for the context and work buffers
+SPLIT_GPU_ONLY_SPARE=128                    # MiB the card keeps spare when the whole model fits on it (more would push layers to RAM for nothing)
 # Flash attention: faster attention and a smaller KV cache. "auto" lets llama.cpp turn it on where the GPU
 # supports it and fall back otherwise (safe on older cards); "on"/"off" force it. A quantized KV cache needs it.
 SPLIT_FLASH_ATTN="${NODEYARD_SPLIT_FLASH_ATTN:-auto}"
@@ -762,6 +768,16 @@ split_threads() {
     return 0
 }
 
+# split_single_node -- true when the plan is one server on the main node (its RAM and graphics card), with no RPC servers
+split_single_node() {
+    local i
+    if [[ "${NODEYARD_SPLIT_SINGLE:-1}" == 0 ]]; then return 1; fi
+    for i in "${!PLAN_NAMES[@]}"; do
+        if ((i > 0)) && ((${PLAN_SHARE[i]:-0} > 0)); then return 1; fi
+    done
+    return 0
+}
+
 # split_cram -- MiB for llama.cpp's prompt cache (-cram) on the main node. Conversations other than the current one
 # keep the prompt the model already read there, so switching chats or programs (dashboard, yardcode, the Mac app)
 # doesn't make it re-read a whole conversation (at ~20 tokens/s, minutes). It gets what the main node has left after
@@ -789,6 +805,7 @@ SPLIT_KV_PER_TOK=""    # bytes of KV cache per token for the whole model (empty:
 SPLIT_NCTX_TRAIN=""    # the model's trained context length, an upper bound, when known
 SPLIT_CTX_PER_NODE=""  # "MiB MiB ..." the context's cache on each plan node, for the table
 SPLIT_CTX_MAX=""       # the most a context could physically be (KV-only ceiling), for the message
+SPLIT_PLAN_JSON=""     # ctxplan.py's whole answer, for the dashboard's context slider
 SPLIT_HDR_FILE=""
 
 ctxplan_py() { python3 "${NY_SHARE}/dashboard/ctxplan.py" "$@"; }
@@ -836,37 +853,47 @@ split_fetch_header() {
     return 0
 }
 
-# split_node_kv_budgets -- echo "budgetMiB:share" per plan node (then the GPU, if
-# it holds a share), where budget is the RAM a node can spend on KV cache and
-# share is its fraction of the layers.  Also sets SPLIT_SHARES to "s1,s2,..." for
-# the plan nodes (no GPU), aligned with PLAN_NAMES.
+# split_ctx_places -- where a context's cache goes, for ctxplan.py. Sets (call it plainly, not in $( ), or they are lost):
+#   SPLIT_PLACES  "name:gpu:total:free:model:other:share:card:vram,..." (MiB): each place that holds layers. free is what is
+#                 free now with the running split model already taken out (split_node_table does that), other the work
+#                 buffers and prompt cache, share the fraction of the cache that lands there, card the MiB the graphics
+#                 card takes off this machine's RAM first, vram the part of the model on that card.
+#   SPLIT_SHARES  "s1,s2,..." the plan nodes' shares (no GPU), aligned with PLAN_NAMES.
+#   SPLIT_FAST_MIB  the graphics card's room for a context, when the whole model is on it (else empty).
+# One server on one machine with a graphics card is one pool: llama.cpp fills the card (keeping SPLIT_GPU_RESERVE) and
+# puts what is left in RAM, so a longer context moves layers to RAM instead of running out of video memory.
+SPLIT_PLACES=""
 SPLIT_SHARES=""
-split_node_kv_budgets() {
+SPLIT_FAST_MIB=""
+split_ctx_places() {
+    SPLIT_PLACES=""
     SPLIT_SHARES=""
-    local total=0 i cram budget share out="" shares=""
+    SPLIT_FAST_MIB=""
+    local total=0 i cram other share gpu="${PLAN_GPU_SHARE:-0}" vram card
     for i in "${!PLAN_SHARE[@]}"; do total=$((total + PLAN_SHARE[i])); done
-    total=$((total + ${PLAN_GPU_SHARE:-0}))
+    total=$((total + gpu))
     ((total > 0)) || return 1
     cram="$(split_cram)" || cram=0
-    for i in "${!PLAN_NAMES[@]}"; do
-        if [[ $i -eq 0 ]]; then
-            budget=$((PLAN_FREE[0] - PLAN_SHARE[0] - SPLIT_WORK - cram))
-        else
-            budget=$((PLAN_FREE[i] - PLAN_SHARE[i] - SPLIT_WORK))
-        fi
-        ((budget < 0)) && budget=0
-        share="$(awk -v s="${PLAN_SHARE[i]}" -v t="$total" 'BEGIN{printf "%.6f", s/t}')" || share="0"
-        out+="${out:+,}${budget}:${share}"
-        shares+="${shares:+,}${share}"
-    done
-    if ((${PLAN_GPU_SHARE:-0} > 0)); then
-        budget=$((SPLIT_GPU_RESERVE - 256))
-        ((budget < 0)) && budget=0
-        share="$(awk -v s="${PLAN_GPU_SHARE}" -v t="$total" 'BEGIN{printf "%.6f", s/t}')" || share="0"
-        out+=",${budget}:${share}"
+    vram="${PLAN_GPU_TOTAL:-0}"
+    ((vram >= gpu + SPLIT_GPU_RESERVE)) || vram=$((gpu + SPLIT_GPU_RESERVE))
+    if ((gpu > 0)) && [[ -z "${SPLIT_MOE_CPU:-}" ]] && split_single_node; then
+        card=$((vram - SPLIT_GPU_RESERVE - gpu))
+        SPLIT_PLACES="${PLAN_NAMES[0]}:0:${PLAN_TOTAL[0]:-${PLAN_FREE[0]}}:${PLAN_FREE[0]}:${PLAN_SHARE[0]}:$((SPLIT_WORK + cram)):1:${card}:${gpu}"
+        for i in "${!PLAN_NAMES[@]}"; do SPLIT_SHARES+="${SPLIT_SHARES:+,}$((i == 0 ? 1 : 0))"; done
+        if ((PLAN_SHARE[0] == 0)); then SPLIT_FAST_MIB=$((vram - gpu - 256)); fi
+        return 0
     fi
-    SPLIT_SHARES="$shares"
-    printf '%s\n' "$out"
+    for i in "${!PLAN_NAMES[@]}"; do
+        other=$SPLIT_WORK
+        if [[ $i -eq 0 ]]; then other=$((other + cram)); fi
+        share="$(awk -v s="${PLAN_SHARE[i]}" -v t="$total" 'BEGIN{printf "%.6f", s/t}')" || share="0"
+        SPLIT_PLACES+="${SPLIT_PLACES:+,}${PLAN_NAMES[i]}:0:${PLAN_TOTAL[i]:-${PLAN_FREE[i]}}:${PLAN_FREE[i]}:${PLAN_SHARE[i]}:${other}:${share}:0:0"
+        SPLIT_SHARES+="${SPLIT_SHARES:+,}${share}"
+    done
+    if ((gpu > 0)); then
+        share="$(awk -v s="$gpu" -v t="$total" 'BEGIN{printf "%.6f", s/t}')" || share="0"
+        SPLIT_PLACES+=",${PLAN_NAMES[0]}:1:${vram}:${vram}:${gpu}:256:${share}:0:0"
+    fi
     return 0
 }
 
@@ -878,24 +905,25 @@ split_node_kv_budgets() {
 split_size_ctx() {
     SPLIT_CTX_PER_NODE=""
     SPLIT_CTX_MAX=""
+    SPLIT_PLAN_JSON=""
     [[ "${SPLIT_CTX_MODE:-fixed}" == max ]] || return 0
     local small="Couldn't read the model's shape to size the context to the RAM"
     split_fetch_header || true
-    local kv_per_tok="" budgets="" plan="" rec="" mx=""
+    local kv_per_tok="" plan="" rec="" mx="" numbers=""
     if [[ -n "$SPLIT_HDR_FILE" ]]; then
         kv_per_tok="$(ctxplan_py kvpertok --header "$SPLIT_HDR_FILE" --kv "$SPLIT_KV" 2>/dev/null)" || kv_per_tok=""
     fi
-    if [[ "$kv_per_tok" =~ ^[0-9]+$ ]] && ((kv_per_tok > 0)) && budgets="$(split_node_kv_budgets)" && [[ -n "$budgets" ]]; then
+    if [[ "$kv_per_tok" =~ ^[0-9]+$ ]] && ((kv_per_tok > 0)) && split_ctx_places; then
         SPLIT_KV_PER_TOK="$kv_per_tok"
         # Ask for both the ceiling (KV-only) and the recommended size, which keeps
         # the compute buffer free so the model doesn't OOM on warm-up and reload
         # in a loop.  We deploy the recommended size and report the ceiling too.
-        plan="$(ctxplan_py plan --header "$SPLIT_HDR_FILE" --kv "$SPLIT_KV" --nodes "$budgets" \
+        plan="$(ctxplan_py plan --header "$SPLIT_HDR_FILE" --kv "$SPLIT_KV" --places "$SPLIT_PLACES" --fast-mib "${SPLIT_FAST_MIB:-0}" \
             --headroom "$SPLIT_CTX_HEADROOM" --ubatch "$SPLIT_UBATCH" 2>/dev/null)" || plan=""
         if [[ -n "$plan" ]]; then
-            rec="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin)["recommended"]))' 2>/dev/null)" || rec=""
-            mx="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin)["max"]))' 2>/dev/null)" || mx=""
-            SPLIT_NCTX_TRAIN="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("n_ctx_train") or 0))' 2>/dev/null)" || SPLIT_NCTX_TRAIN=""
+            SPLIT_PLAN_JSON="$plan"
+            numbers="$(printf '%s' "$plan" | python3 -c 'import sys,json;p=json.load(sys.stdin);print(int(p["recommended"]),int(p["max"]),int(p.get("n_ctx_train") or 0))' 2>/dev/null)" || numbers=""
+            read -r rec mx SPLIT_NCTX_TRAIN <<<"$numbers" || true
             [[ "$SPLIT_NCTX_TRAIN" =~ ^[1-9][0-9]*$ ]] || SPLIT_NCTX_TRAIN=""
         fi
         if [[ "$rec" =~ ^[0-9]+$ ]] && ((rec >= 512)); then
@@ -1135,13 +1163,7 @@ split_manifest() {
     local single_mode=1 main_load_args="" main_threads=2 main_annotations="" plan_shares=""
     local fetch_script main_fetch main_bin="${SPLIT_LLAMA_BUILD}" main_rt="" main_env="" main_image="ghcr.io/ggml-org/llama.cpp:server"
     cache_key="$(split_cache_key "$SPLIT_FILE")"
-    [[ "${NODEYARD_SPLIT_SINGLE:-1}" == 0 ]] && single_mode=0
-    for i in "${!PLAN_NAMES[@]}"; do
-        if ((i > 0)) && ((${PLAN_SHARE[i]:-0} > 0)); then
-            single_mode=0
-            break
-        fi
-    done
+    split_single_node || single_mode=0
     fetch_script="$(
         cat <<FETCH
           set -e
@@ -1227,6 +1249,8 @@ YAML
             if [[ "${#SPLIT_NO_CACHE[@]}" -gt 0 ]] && ny_in_list "${PLAN_NAMES[i]}" "${SPLIT_NO_CACHE[@]}"; then cache_arg=""; fi
             mem_req=$((share + 256))
             mem_lim=$((share + share * 15 / 100 + 512))
+            # a long context's cache sits here too: allow what the node has free, or the pod is killed while it loads
+            if ((${PLAN_FREE[i]:-0} - 256 > mem_lim)); then mem_lim=$((PLAN_FREE[i] - 256)); fi
             threads="$(split_threads "$i")"
             rpc_list+="${rpc_list:+,}${n}.${SPLIT_NS}.svc.cluster.local:50052"
             ts_list+="${ts_list:+,}${share}"
@@ -1322,7 +1346,8 @@ YAML
             fi
             if ((${PLAN_GPU_SHARE:-0} > 0)); then
                 if ((${PLAN_SHARE[0]:-0} == 0)); then
-                    main_load_args=$'\n        - -ngl\n        - "999"'
+                    # the whole model is on the card; a context too long for it moves layers to RAM instead of failing
+                    printf -v main_load_args '\n        - --fit\n        - "on"\n        - --fit-target\n        - "%s"' "$SPLIT_GPU_ONLY_SPARE"
                 fi
                 plan_shares+="${plan_shares:+,}${PLAN_NAMES[0]} GPU=${PLAN_GPU_SHARE}"
             fi
@@ -1656,6 +1681,8 @@ ai_split_plan() {
     split_parse_flags "$@"
     split_pick_model
     split_print_plan
+    # for the dashboard's context slider: the size a max load gets, and what each machine would have left
+    if [[ "${NODEYARD_SPLIT_PLAN_JSON:-0}" == 1 && -n "${SPLIT_PLAN_JSON:-}" ]]; then echo "Context plan: ${SPLIT_CTX} ${SPLIT_PLAN_JSON}"; fi
     echo "Deploy it with: nodeyard ai split deploy --model ${SPLIT_MODEL_SPEC} --main ${SPLIT_MAIN}$([[ "$SPLIT_MODEL_DIR" != "$SPLIT_DEFAULT_MODEL_DIR" ]] && printf ' --model-dir %q' "$SPLIT_MODEL_DIR" || true)"
     return 0
 }

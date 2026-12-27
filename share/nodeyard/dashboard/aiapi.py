@@ -23,6 +23,7 @@ import urllib.parse
 
 import aisearch
 import ctxmax
+import ctxplan
 import modelpath
 import turns
 
@@ -173,8 +174,9 @@ def clean_chat_messages(messages, allow_custom_tools=False):
 
 # The Tuning page's saved per-node settings (--threads/--reserve), added to every split model run it starts.
 EXTRA_SPLIT_ARGS = lambda: []  # noqa: E731
-# Environment hints a dry-run plan may be given (ai_split.sh reads them): where a downloaded file already is.
-JOB_ENV_HINTS = {"NODEYARD_SPLIT_LOCAL_AT"}
+# Environment hints a dry-run plan may be given (ai_split.sh reads them): where a downloaded file already is, and to
+# print the memory numbers behind the context slider.
+JOB_ENV_HINTS = {"NODEYARD_SPLIT_LOCAL_AT", "NODEYARD_SPLIT_PLAN_JSON"}
 
 
 def chat_payload_for_target(target, payload):
@@ -624,8 +626,8 @@ def build_command(action, p, nodes, key_path):
                 ctx = int(raw_ctx)
             except (TypeError, ValueError):
                 raise AIError("Bad context length.")
-            if not 512 <= ctx <= 131072:
-                raise AIError("The context length must be between 512 and 131072, or \"max\".")
+            if not ctxplan.CTX_MIN <= ctx <= ctxplan.CTX_HARD_CAP:
+                raise AIError("The context length must be between %d and %d, or \"max\"." % (ctxplan.CTX_MIN, ctxplan.CTX_HARD_CAP))
         argv = ["ai", "split", action, "--model", spec, "--ctx", str(ctx)] + list(EXTRA_SPLIT_ARGS())   # (per-node threads/reserve from Tuning)
         if action == "switch" and p.get("keep_old") is True:
             argv.append("--keep-old")

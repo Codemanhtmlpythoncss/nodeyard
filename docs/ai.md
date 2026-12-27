@@ -113,7 +113,20 @@ memory across those machines allows — it reads the model's shape, works out th
 cache each machine would hold, and picks the largest context that fits every one
 (leaving a little headroom, and never past the model's trained limit). A smaller
 `--kv-cache` (q8_0 or q4_0) makes the cache fit more context in the same memory.
-The dashboard exposes the same choice as **Max for RAM** when you load a model.
+
+When you run or switch a model in the dashboard, a slider picks the context
+length, from 0 to the most the memory can hold. While you drag it, it says how
+much RAM would stay free on each machine and the least to leave free. What is in
+use now and the model itself are already taken off; the memory a running split
+model holds counts as free, because that model is unloaded first. Past the safe
+size the slider turns to the warning colour: the model may still load there, but
+can run out of memory and restart. **Max for RAM** picks the longest safe size,
+and works it out again when the model loads.
+
+On one machine with a graphics card, the card and the RAM count as one pool: a
+context too long for the card moves part of the model to RAM, which is slower.
+When the whole model fits on the card, **Max for RAM** stays at a size that keeps
+it there (or 16384 tokens, if that is more); drag further to use the RAM too.
 
 **When the model times out**, `sudo nodeyard ai split diagnose` checks every
 step between the server and the model, in order: is its machine in the cluster,

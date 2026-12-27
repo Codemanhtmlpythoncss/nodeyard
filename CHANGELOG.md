@@ -10,12 +10,14 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 ### Changed
 
 - **The address you set for a machine is the one that is used.** An address typed under Nodes > Connections is now the one the dashboard checks, reads the node agent at, opens terminals to and shows, before any address it finds by itself. Host names work there and when adding a device, not only IP addresses.
+- **Max for RAM uses the graphics card and the RAM together.** On one machine with a card, a context too long for the card now moves part of the model to RAM (slower) instead of failing to load. When the whole model fits on the card, Max for RAM keeps it there, or picks 16384 tokens if that is more. Worker pods may also use what their machine has free, so a long context isn't killed while it loads.
 - **"Status unknown" says what is wrong.** A node Kubernetes hasn't heard from is shown as *Up, not reporting* (the machine answers) or *Offline* (nothing answers), and only as *Status unknown* until it has been checked.
 
 - **The public model API on 443 shares the port with the tailnet dashboard.** The dashboard's tailnet-only address stays plain `https://NAME.ts.net/`; the model API is mounted at `/v1` and the control API at `/api/v1` beside it. Internet (Funnel) visitors get only those two: the dashboard answers 404 to any request through the tailnet address that Tailscale didn't sign with a tailnet person (`Tailscale-User-Login`), so tagged devices use the http:// address there. Only a public dashboard on 443 still moves the tailnet address to 9443, and an earlier move to 9443 goes back on the next `public on` / Save ports. Settings shows the Dashboard port picker only while the dashboard is public.
 
 ### Added
 
+- **A slider for the context length.** Loading a split model now has a slider from 0 to the most the machines' memory can hold. It shows how much RAM would be left free on each machine while you move it and the least to leave free, and it already takes off the RAM in use now and the model itself. (A split model that is running counts as free: it unloads first.)
 - **Find out why the model times out.** `sudo nodeyard ai split diagnose` (`--quick`, `--json`) checks every step between the server and the model, says which one fails, why and what to do, and shows the model's last log lines. The dashboard has the same check: **Check connection** on the split model's card, and **Find out why** under a chat error or a failed keep-warm ping. Those errors and the log now say the reason too, not only "timed out".
 - **Tailscale as a fallback for the LAN.** While a node's LAN address doesn't answer but its Tailscale address does, its cluster traffic goes through Tailscale, so it stays Ready and can run models; it goes back when the LAN works again:
   - on by default where Tailscale and the reconnect timer are; `nodeyard tailscale-fallback status|on|off`, or the setting `network.tailscale-fallback`;

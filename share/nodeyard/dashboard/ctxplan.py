@@ -410,6 +410,53 @@ def ctx_plan(nodes, kv_per_tok, *, params=None, n_ubatch=DEFAULT_UBATCH,
 
 
 # ---------------------------------------------------------------------------
+# What each machine has left at a given context (the dashboard's slider)
+# ---------------------------------------------------------------------------
+# A place is a machine's RAM, or its graphics card, in MiB:
+#   free   what is free now, with the model that is being replaced already taken out
+#   model  the weights it holds;  other  work buffers and the prompt cache
+#   share  the fraction of the context's cache that lands there
+#   card   what the machine's graphics card takes off its RAM first (one server
+#          fills the card, then uses RAM, so the two are one pool)
+#   vram   how much of the model is on that card
+# web/ctxslider.js does the same sums while the slider moves (tests/test_ctx_slider.py keeps the two in step).
+
+GOOD_CTX = 16384   # a model all on the graphics card spills into RAM rather than get less than this
+
+
+def place_budget_mib(place):
+    """MiB this place can spend on a context's cache."""
+    return max(0.0, place["free"] - place["other"] - place["model"] + place.get("card", 0))
+
+
+def left_free_mib(place, ctx, kv_per_tok):
+    """MiB still free on this place with a context of ``ctx`` tokens loaded (negative: it doesn't fit)."""
+    cache = ctx * kv_per_tok * place["share"] / MIB
+    return place["free"] - place["other"] - max(0.0, place["model"] + cache - place.get("card", 0))
+
+
+def places_plan(places, kv_per_tok, *, params=None, n_ubatch=DEFAULT_UBATCH, headroom=0.9, cap_ctx=0, fast_mib=0):
+    """``ctx_plan`` for places, plus each one's numbers and ``least``: the MiB to leave free there. At the
+    recommended context the tightest place has just its ``least`` left (more when the trained context is the limit).
+
+    ``fast_mib``: the graphics card's room for a context when the whole model is on it. The recommended size then
+    keeps it there (a model that spills into RAM answers far slower), unless that is a very short context.
+    """
+    held = [p for p in places if p["share"] > 0]
+    plan = ctx_plan([(place_budget_mib(p), p["share"]) for p in held], kv_per_tok, params=params,
+                    n_ubatch=n_ubatch, headroom=headroom, cap_ctx=cap_ctx)
+    spare = plan["compute_mib"]
+    if fast_mib > 0:
+        cap = cap_ctx or plan["n_ctx_train"]
+        fast = recommended_ctx([(fast_mib, 1.0)], kv_per_tok, headroom=headroom, cap_ctx=cap, compute_mib=spare)
+        plan["fast"] = fast
+        plan["recommended"] = min(plan["recommended"], max(fast, GOOD_CTX))
+    plan["kv_per_tok"] = kv_per_tok
+    plan["places"] = [dict(p, least=int(round(place_budget_mib(p) * (1 - headroom) + spare))) for p in held]
+    return plan
+
+
+# ---------------------------------------------------------------------------
 # CLI used by ai_split.sh (bash): numbers in, one number or JSON out
 # ---------------------------------------------------------------------------
 
@@ -423,6 +470,19 @@ def _parse_nodes(spec):
         free_s, share_s = item.split(":")
         nodes.append((float(free_s), float(share_s)))
     return nodes
+
+
+def _parse_places(spec):
+    """"name:gpu:total:free:model:other:share:card:vram,..." -> [place, ...] (see ``places_plan``)."""
+    places = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        name, gpu, total, free, model, other, share, card, vram = item.split(":")
+        places.append({"name": name, "gpu": gpu == "1", "total": int(total), "free": int(free), "model": int(model),
+                       "other": int(other), "share": float(share), "card": int(card), "vram": int(vram)})
+    return places
 
 
 def main(argv):
@@ -457,7 +517,10 @@ def main(argv):
     spn = sub.add_parser("plan", help="max and recommended context as JSON")
     spn.add_argument("--header", required=True)
     spn.add_argument("--kv", default="f16", choices=sorted(KV_ELEM_BYTES))
-    spn.add_argument("--nodes", required=True, help='"freeMiB:share,freeMiB:share,..."')
+    where = spn.add_mutually_exclusive_group(required=True)
+    where.add_argument("--nodes", help='"freeMiB:share,freeMiB:share,..."')
+    where.add_argument("--places", help='"name:gpu:total:free:model:other:share:card:vram,..." (MiB): also says what each has left')
+    spn.add_argument("--fast-mib", type=float, default=0.0, help="room on the graphics card when the whole model is on it (with --places)")
     spn.add_argument("--headroom", type=float, default=0.9)
     spn.add_argument("--reserve-mib", type=float, default=0.0)
     spn.add_argument("--ubatch", type=int, default=DEFAULT_UBATCH, help="micro-batch (-ub); smaller leaves more room")
@@ -492,6 +555,11 @@ def main(argv):
         return 0
     if args.cmd == "plan":
         cap = args.cap_ctx or params.get("n_ctx_train") or 0
+        if args.places:
+            print(json.dumps(places_plan(_parse_places(args.places), kv_bytes_per_token(params, args.kv), params=params,
+                                         n_ubatch=args.ubatch, headroom=args.headroom, cap_ctx=cap, fast_mib=args.fast_mib),
+                             separators=(",", ":")))
+            return 0
         plan = ctx_plan(_parse_nodes(args.nodes), kv_bytes_per_token(params, args.kv),
                         params=params, n_ubatch=args.ubatch, headroom=args.headroom,
                         reserve_mib=args.reserve_mib, cap_ctx=cap)

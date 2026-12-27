@@ -170,12 +170,12 @@ class SizerTests(unittest.TestCase):
     def test_location_hint_skips_the_disk_scan(self):
         b = Backend(where=("node-2", 1234))
         ctxmax.CtxMax(b).ask(q(), wait=2)
-        self.assertEqual(b.runs[0][2], {"NODEYARD_SPLIT_LOCAL_AT": "node-2 1234"})
+        self.assertEqual(b.runs[0][2], {"NODEYARD_SPLIT_PLAN_JSON": "1", "NODEYARD_SPLIT_LOCAL_AT": "node-2 1234"})
 
     def test_no_hint_for_a_download(self):
         b = Backend(where=("node-2", 1234))
         ctxmax.CtxMax(b).ask({"file": "x.gguf", "ctx": "max", "kv_cache": "f16", "repo": "a/b"}, wait=2)
-        self.assertEqual(b.runs[0][2], {})
+        self.assertEqual(b.runs[0][2], {"NODEYARD_SPLIT_PLAN_JSON": "1"})
 
     def test_measured_with_loaded_model(self):
         out = ctxmax.CtxMax(Backend(), loaded_model=lambda: "old.gguf").ask(q(), wait=2)

@@ -28,7 +28,11 @@ KEEP = 200            # answers kept on disk (the oldest go first)
 
 
 def parse(text):
-    """{"ctx": N, "max": M[, "trained": T]} from a --ctx max plan's output, or None."""
+    """{"ctx": N, "max": M[, "trained": T][, "ram": {...}]} from a --ctx max plan's output, or None.
+    "ram" is what the slider needs to say how much memory a context leaves free (_ram)."""
+    full = _full_answer(text)
+    if full is not None:
+        return full
     m = re.search(r"Context: (\d+) tokens", text) or re.search(r"Context set to (\d+) tokens", text)
     if not m:
         return None
@@ -38,6 +42,35 @@ def parse(text):
     trained = re.search(r"Trained context: (\d+) tokens", text)
     if trained and int(trained.group(1)) > 0:
         out["trained"] = int(trained.group(1))
+    return out
+
+
+def _full_answer(text):
+    """The answer in the plan's "Context plan: N {json}" line (ai_split.sh prints it for NODEYARD_SPLIT_PLAN_JSON=1),
+    or None when there is none or it doesn't read."""
+    m = re.search(r"^Context plan: (\d+) (\{.*\})\s*$", text, re.M)
+    if not m:
+        return None
+    try:
+        plan = json.loads(m.group(2))
+        ctx = int(m.group(1))
+        out = {"ctx": ctx, "max": max(ctx, int(plan["max"])), "ram": _ram(plan)}
+        if int(plan.get("n_ctx_train") or 0) > 0:
+            out["trained"] = int(plan["n_ctx_train"])
+        return out
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _ram(plan):
+    """What the slider needs: the cache's bytes per token, and for each machine (or graphics card) that holds a part of
+    the model its MiB in total, free, for the model, for other buffers, and the least to leave free."""
+    out = {"kv_per_tok": float(plan["kv_per_tok"]), "places": []}
+    for p in plan["places"]:
+        row = {k: int(p[k]) for k in ("total", "free", "model", "other", "card", "vram", "least")}
+        out["places"].append(dict(row, name=str(p["name"]), gpu=bool(p["gpu"]), share=float(p["share"])))
+    if int(plan.get("fast") or 0) > 0:
+        out["fast"] = int(plan["fast"])   # tokens up to which the whole model stays on the graphics card
     return out
 
 
@@ -62,6 +95,11 @@ def scale(answer, from_kv, to_kv):
     out = {"ctx": ctx, "max": max(ctx, one(answer.get("max") or answer["ctx"]))}
     if answer.get("trained"):
         out["trained"] = answer["trained"]
+    ram = answer.get("ram")
+    if ram:
+        out["ram"] = dict(ram, kv_per_tok=ram["kv_per_tok"] / ratio)
+        if ram.get("fast"):
+            out["ram"]["fast"] = one(ram["fast"])
     return out
 
 
@@ -194,24 +232,25 @@ class CtxMax:
         return done
 
     def _env(self, p):
-        """Where a downloaded file is, from the disk inventory, so the plan needn't scan every disk."""
+        """What the plan is told: to print the memory numbers too, and where a downloaded file is (from the disk
+        inventory, so it needn't scan every disk)."""
+        env = {"NODEYARD_SPLIT_PLAN_JSON": "1"}
         where = getattr(self.backend, "model_location", None)
         if not (p.get("local") is True and callable(where)):
-            return None
+            return env
         try:
             found = where(str(p.get("file") or ""))
         except Exception:  # noqa: BLE001 -- only a shortcut: without it the plan scans the disks
-            return None
-        if not found:
-            return None
-        node, size = found
-        return {"NODEYARD_SPLIT_LOCAL_AT": "%s %d" % (node, int(size))}
+            return env
+        if found:
+            node, size = found
+            env["NODEYARD_SPLIT_LOCAL_AT"] = "%s %d" % (node, int(size))
+        return env
 
     def _plan(self, key, p, done):
         answer, error = None, None
         try:
-            env = self._env(p)
-            jid = self.backend.run("plan", p, env=env) if env else self.backend.run("plan", p)
+            jid = self.backend.run("plan", p, env=self._env(p))
             lines, since, status, end = [], 0, "running", time.monotonic() + PLAN_TIMEOUT
             while True:
                 v = self.backend.job(jid, since)
@@ -242,7 +281,7 @@ class CtxMax:
             except Exception:  # noqa: BLE001
                 model = ""
             if model:
-                answer["measured_with"] = model   # its memory counted as used: the real max is higher once it unloads
+                answer["measured_with"] = model   # its memory is counted as free: it unloads before the new one loads
         with self.lock:
             if answer is not None:
                 self.answers[key] = {"at": self.clock(), "answer": answer}
