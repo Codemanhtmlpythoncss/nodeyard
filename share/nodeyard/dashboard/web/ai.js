@@ -2118,54 +2118,79 @@
     old ? "Switch" : "Run it");
     queueMicrotask(() => {
       const body = $("#confirmbody"), ctx = body.querySelector('[data-v="ctx"]'), ctxmax = body.querySelector('[data-v="ctxmax"]'), hint = body.querySelector("[data-ctxmax-hint]"), ctxLabel = ctx.parentElement;
-      let savedCtx = ctx.value, wasMax = false, requestSeq = 0, lastKey = "";
+      let savedCtx = ctx.value, wasMax = false, requestSeq = 0, lastKey = "", poll = 0;
+      // The exact max comes from a dry-run plan the server runs in the background (minutes on a slow cluster).
+      // Meanwhile it gives a quick estimate or says it's still working: the box never falls back to 8k, and a
+      // load started with Max ticked sizes the context to the RAM itself whatever this shows.
+      const choice = () => {
+        const kv = body.querySelector('[data-v="kv"]').value || "f16", auto = body.querySelector('[data-v="auto"]').checked;
+        const nodes = auto ? "" : Array.from(body.querySelectorAll('input[type="checkbox"][data-v^="n-"]:checked')).map((el) => el.dataset.v.slice(2)).join(",");
+        return { key: JSON.stringify([file, kv, nodes]), url: "/api/ai/ctxmax?file=" + encodeURIComponent(file) + "&repo=" + encodeURIComponent(repo || "") + "&local=" + (localNode || localFile ? "1" : "0") + "&kv=" + encodeURIComponent(kv) + "&nodes=" + encodeURIComponent(nodes) };
+      };
+      const answerOf = (r) => r && r.ok && Number.isFinite(+r.ctx) && +r.ctx > 0
+        ? { ctx: +r.ctx, max: Number.isFinite(+r.max) && +r.max > 0 ? +r.max : +r.ctx, loaded: r.measured_with || "", estimate: !r.exact, pending: !!r.pending, note: r.note || "" } : null;
       const showAnswer = (answer) => {
         ctx.value = String(answer.ctx);
         const context = Math.round(answer.ctx).toLocaleString(), ceiling = Math.round(answer.max).toLocaleString();
-        hint.textContent = answer.max > answer.ctx
-          ? "Max for RAM: " + context + " tokens (the RAM could hold up to " + ceiling + "; the rest is kept for the compute buffer)"
-          : "Max for RAM: " + context + " tokens (the RAM ceiling is " + ceiling + ").";
-        if (answer.loaded) hint.textContent += " Worked out while " + answer.loaded + " holds memory, so the real max is higher once it unloads (the load works it out again then).";
+        let text = "Max for RAM: " + (answer.estimate ? "about " : "") + context + " tokens" + (answer.max > answer.ctx
+          ? " (the RAM could hold up to " + ceiling + "; the rest is kept for the compute buffer)."
+          : " (the RAM ceiling is " + ceiling + ").");
+        if (answer.estimate) text += answer.pending ? " Checking the exact figure…" : " (from an earlier check)";
+        if (answer.loaded) text += " Worked out while " + answer.loaded + " holds memory, so the real max is higher once it unloads (the load works it out again then).";
+        if (answer.note && !answer.pending) text += " The newest check failed: " + answer.note;
+        hint.textContent = text;
         hint.style.color = "";
       };
+      const stopPoll = () => { clearTimeout(poll); poll = 0; };
+      const ask = (seq, want, wait) => getJSON(want.url + "&wait=" + wait).then((r) => {
+        if (seq !== requestSeq || !ctxmax.checked || !ctxmax.isConnected) return;   // changed, unticked or closed
+        const answer = answerOf(r);
+        if (answer) {
+          if (!answer.estimate) ctxmaxCache.set(want.key, answer);
+          showAnswer(answer);
+          if (answer.pending) poll = setTimeout(() => ask(seq, want, 2.5), 1000);
+        } else if (r && r.ok && r.pending) {
+          hint.textContent = "Still working out the max (it checks every machine's free memory)… You can start now: the load sizes the context to the RAM itself.";
+          hint.style.color = "";
+          poll = setTimeout(() => ask(seq, want, 2.5), 1000);
+        } else {
+          hint.textContent = (r && r.error || "Couldn't work out the max.") + " You can still start with Max: the load sizes the context to the RAM itself.";
+          hint.style.color = "var(--warn)";
+        }
+      }).catch(() => {
+        if (seq !== requestSeq || !ctxmax.checked) return;
+        hint.textContent = "Couldn't reach the dashboard server."; hint.style.color = "var(--bad)";
+      });
       const updateCtxMax = () => {
         const active = ctxmax.checked;
         if (active !== wasMax) {
-          if (active) savedCtx = ctx.value;
+          if (active) savedCtx = ctx.value || savedCtx;
           else ctx.value = savedCtx;
         }
         wasMax = active;
         ctx.disabled = active;
+        ctx.placeholder = active ? "max" : "";
         ctxLabel.style.opacity = active ? "0.55" : "";
         if (!active) {
-          requestSeq++; lastKey = ""; hint.textContent = ""; hint.style.color = "";
+          stopPoll(); requestSeq++; lastKey = ""; hint.textContent = ""; hint.style.color = "";
           return;
         }
-        const kv = body.querySelector('[data-v="kv"]').value || "f16", auto = body.querySelector('[data-v="auto"]').checked;
-        const nodes = auto ? "" : Array.from(body.querySelectorAll('input[type="checkbox"][data-v^="n-"]:checked')).map((el) => el.dataset.v.slice(2)).join(",");
-        const key = JSON.stringify([file, kv, nodes]);
-        if (key === lastKey) return;
-        lastKey = key;
-        const seq = ++requestSeq, cached = ctxmaxCache.get(key);
+        const want = choice();
+        if (want.key === lastKey) return;
+        lastKey = want.key;
+        stopPoll();
+        const seq = ++requestSeq, cached = ctxmaxCache.get(want.key);
         if (cached) { showAnswer(cached); return; }
         ctx.value = ""; hint.textContent = "Working out the max…"; hint.style.color = "";
-        const url = "/api/ai/ctxmax?file=" + encodeURIComponent(file) + "&repo=" + encodeURIComponent(repo || "") + "&local=" + (localNode || localFile ? "1" : "0") + "&kv=" + encodeURIComponent(kv) + "&nodes=" + encodeURIComponent(nodes);
-        getJSON(url).then((r) => {
-          if (seq !== requestSeq || !ctxmax.checked) return;
-          if (r && r.ok && Number.isFinite(+r.ctx) && +r.ctx > 0) {
-            const answer = { ctx: +r.ctx, max: Number.isFinite(+r.max) && +r.max > 0 ? +r.max : +r.ctx, loaded: r.measured_with || "" };
-            ctxmaxCache.set(key, answer); showAnswer(answer);
-          } else { hint.textContent = r && r.error || "Couldn't work out the max."; hint.style.color = "var(--bad)"; }
-        }).catch(() => {
-          if (seq !== requestSeq || !ctxmax.checked) return;
-          hint.textContent = "Couldn't reach the dashboard server."; hint.style.color = "var(--bad)";
-        });
+        ask(seq, want, 2.5);
       };
       ctxmax.addEventListener("change", updateCtxMax);
       body.querySelector('[data-v="kv"]').addEventListener("change", updateCtxMax);
       body.querySelector('[data-v="auto"]').addEventListener("change", updateCtxMax);
       body.querySelectorAll('input[type="checkbox"][data-v^="n-"]').forEach((el) => el.addEventListener("change", updateCtxMax));
       updateCtxMax();
+      // Max not ticked: start the check anyway (it doesn't wait), so the figure is ready if it gets ticked
+      if (!ctxmax.checked) { const want = choice(); if (!ctxmaxCache.has(want.key)) getJSON(want.url + "&wait=0").then((r) => { const a = answerOf(r); if (a && !a.estimate) ctxmaxCache.set(want.key, a); }).catch(() => {}); }
     });
     const vals = await pending;
     if (!vals) return;

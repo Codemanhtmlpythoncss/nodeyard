@@ -195,10 +195,16 @@ split_model_info() {
 # (no download, so no Hugging Face lookup and no checksum).
 split_local_model_info() {
     local -a nodes=()
-    local scan found node attempt
+    local scan found="" node attempt
+    # NODEYARD_SPLIT_LOCAL_AT="NODE BYTES": where the file is, from the dashboard's own disk inventory. Only its
+    # quick "how much context fits" plan sets it, so that dry run doesn't wait on a helper pod on every disk
+    # (a node that keeps dropping out made it take minutes). Anything malformed is ignored and the disks are scanned.
+    if [[ "${NODEYARD_SPLIT_LOCAL_AT:-}" =~ ^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)\ ([1-9][0-9]{0,15})$ ]]; then
+        found="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+    fi
     # Every node, NotReady ones too: a node that drops out for a moment (or whose helper's output can't be read)
     # shows as an ERROR line, and the file may well be there, so look again before saying it isn't.
-    for attempt in 1 2 3; do
+    [[ -n "$found" ]] || for attempt in 1 2 3; do
         mapfile -t nodes < <(split_scan_nodes)
         scan="$(split_on_nodes ro "$SPLIT_SCAN_SCRIPT" "${nodes[@]}")"
         found="$(awk -v f="$SPLIT_FILE" '/^== / {n = $2} $1 == "MODEL" && $3 == f && $2 > best {best = $2; at = n} END {if (at != "") print at, best}' <<<"$scan")"
@@ -387,7 +393,8 @@ split_node_table() {
         # The node's own kubelet: free space on its root partition (where
         # /var/lib/nodeyard lives) and, when the metrics service has no
         # reading yet, how much memory is really free.
-        summary="$(kctl get --raw "/api/v1/nodes/${name}/proxy/stats/summary" 2>/dev/null | jq -r '"\(.node.memory.availableBytes // "") \(.node.fs.availableBytes // "") \(.node.fs.capacityBytes // "")"' 2>/dev/null || true)"
+        # (a time limit: a node whose kubelet can't be reached used to hold up the whole plan)
+        summary="$(kctl --request-timeout=5s get --raw "/api/v1/nodes/${name}/proxy/stats/summary" 2>/dev/null | jq -r '"\(.node.memory.availableBytes // "") \(.node.fs.availableBytes // "") \(.node.fs.capacityBytes // "")"' 2>/dev/null || true)"
         read -r avail_b disk dcap <<<"$summary"
         [[ "$disk" =~ ^[0-9]+$ ]] || disk=""
         # `ai disk limit`: only the room left under the node's limit counts
@@ -786,24 +793,45 @@ SPLIT_HDR_FILE=""
 ctxplan_py() { python3 "${NY_SHARE}/dashboard/ctxplan.py" "$@"; }
 
 # split_fetch_header -- leave the model's GGUF header in $SPLIT_HDR_FILE (empty
-# on any trouble).  Remote models: a range request for the first 2 MiB; local
+# on any trouble).  Remote models: a range request for the first 6 MiB; local
 # ones: read off the node that holds the file, through a short-lived helper pod.
+# A header that parses is kept (NODEYARD_SPLIT_HEADER_DIR, else ~/.cache), so the
+# next plan for the same file reads none: a model file never changes its shape.
+SPLIT_HEADER_KEEP=16   # headers kept (up to 6 MiB each); the oldest go first
 split_fetch_header() {
     SPLIT_HDR_FILE=""
     command -v python3 >/dev/null 2>&1 || return 0
     [[ -r "${NY_SHARE}/dashboard/ctxplan.py" ]] || return 0
-    local tmp raw
+    local tmp raw dir key cache from f
     tmp="$(mktemp "${TMPDIR:-/tmp}/ny-gguf.XXXXXX" 2>/dev/null)" || return 0
+    dir="${NODEYARD_SPLIT_HEADER_DIR:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/nodeyard/gguf}"
+    if [[ "${SPLIT_LOCAL:-0}" -eq 1 ]]; then key="local:${SPLIT_FILE}:${SPLIT_SIZE:-}"; else key="${SPLIT_URL:-}:${SPLIT_SIZE:-}"; fi
+    cache="${dir}/$(printf '%s' "$key" | cksum | cut -d' ' -f1).gguf"
+    if [[ -s "$cache" ]] && cp "$cache" "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+        SPLIT_HDR_FILE="$tmp"
+        return 0
+    fi
     if [[ "${SPLIT_LOCAL:-0}" -eq 1 ]]; then
-        [[ -n "${PLAN_NAMES[0]:-}" ]] || { rm -f "$tmp"; return 0; }
-        raw="$(split_on_nodes ro "dd if='/m/${SPLIT_FILE}' bs=65536 count=96 2>/dev/null | base64" "${PLAN_NAMES[0]}" 2>/dev/null | sed '1d')" || raw=""
+        # the node the file is on now: the main node, or the one it is copied from first
+        from="${SPLIT_COPY_FROM:-${PLAN_NAMES[0]:-}}"
+        [[ -n "$from" ]] || { rm -f "$tmp"; return 0; }
+        raw="$(split_on_nodes ro "dd if='/m/${SPLIT_FILE}' bs=65536 count=96 2>/dev/null | base64" "$from" 2>/dev/null | sed '1d')" || raw=""
         [[ -n "$raw" ]] && { printf '%s' "$raw" | base64 -d >"$tmp" 2>/dev/null || true; }
     else
         local -a auth=()
         mapfile -t auth < <(split_hf_curl_args)
         curl -fsSL --max-time 30 -r 0-6291455 "${auth[@]}" "$SPLIT_URL" -o "$tmp" 2>/dev/null || true
     fi
-    if [[ -s "$tmp" ]]; then SPLIT_HDR_FILE="$tmp"; else rm -f "$tmp"; fi
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    SPLIT_HDR_FILE="$tmp"
+    if ctxplan_py kvpertok --header "$tmp" >/dev/null 2>&1 && mkdir -p "$dir" 2>/dev/null; then
+        { cp "$tmp" "${cache}.$$" 2>/dev/null && mv -f "${cache}.$$" "$cache" 2>/dev/null; } || rm -f "${cache}.$$" 2>/dev/null || true
+        # shellcheck disable=SC2012 # the names are numbers
+        ls -1t -- "$dir"/[0-9]*.gguf 2>/dev/null | tail -n "+$((SPLIT_HEADER_KEEP + 1))" | while IFS= read -r f; do rm -f -- "$f" 2>/dev/null || true; done || true
+    fi
     return 0
 }
 
@@ -866,6 +894,8 @@ split_size_ctx() {
         if [[ -n "$plan" ]]; then
             rec="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin)["recommended"]))' 2>/dev/null)" || rec=""
             mx="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin)["max"]))' 2>/dev/null)" || mx=""
+            SPLIT_NCTX_TRAIN="$(printf '%s' "$plan" | python3 -c 'import sys,json;print(int(json.load(sys.stdin).get("n_ctx_train") or 0))' 2>/dev/null)" || SPLIT_NCTX_TRAIN=""
+            [[ "$SPLIT_NCTX_TRAIN" =~ ^[1-9][0-9]*$ ]] || SPLIT_NCTX_TRAIN=""
         fi
         if [[ "$rec" =~ ^[0-9]+$ ]] && ((rec >= 512)); then
             SPLIT_CTX="$rec"
@@ -962,6 +992,8 @@ split_print_plan() {
             else
                 echo "  (the most the free RAM safely allows; set a fixed size with --ctx N)"
             fi
+            # (the dashboard caps its quick estimates for the other KV cache types at this)
+            [[ -z "${SPLIT_NCTX_TRAIN:-}" ]] || echo "  Trained context: ${SPLIT_NCTX_TRAIN} tokens"
         fi
     fi
     echo "To keep extra memory free on a node you also use day to day: --reserve NODE=GiB"
@@ -1653,7 +1685,7 @@ split_disk_check() {
         echo "(Disk space in ${SPLIT_MODEL_DIR} is checked by the download itself.)"
         return 0
     fi
-    fs="$(kctl get --raw "/api/v1/nodes/${node}/proxy/stats/summary" 2>/dev/null | jq -r '"\(.node.fs.availableBytes // "") \(.node.fs.capacityBytes // "")"' 2>/dev/null || true)"
+    fs="$(kctl --request-timeout=5s get --raw "/api/v1/nodes/${node}/proxy/stats/summary" 2>/dev/null | jq -r '"\(.node.fs.availableBytes // "") \(.node.fs.capacityBytes // "")"' 2>/dev/null || true)"
     read -r avail cap <<<"$fs"
     [[ "$avail" =~ ^[0-9]+$ && "$cap" =~ ^[0-9]+$ ]] || return 0
     # `ai disk limit` on the main node: only the room under the limit counts
