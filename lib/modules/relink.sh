@@ -475,7 +475,10 @@ relink_cmd() {
         if [[ -n "${RL_DONE[$n]}" ]]; then
             while IFS= read -r line; do ny_hint "$line"; done <<<"${RL_DONE[$n]}"
         fi
-        if [[ "${RL_ANSWERS[$n]}" -eq 1 ]]; then
+        if tsfb_active_for "${RL_IP[$n]:-none}"; then
+            ny_warn "${n} answers only over Tailscale, not at ${RL_IP[$n]}${RL_IFACE[$n]:+ on ${RL_IFACE[$n]}}."
+            silent+=("$n")
+        elif [[ "${RL_ANSWERS[$n]}" -eq 1 ]]; then
             ny_info "  ${n} answers on ${RL_IFACE[$n]:-the network}."
             answering+=("$n")
         else
@@ -503,6 +506,11 @@ relink_cmd() {
             fi
         fi
     fi
+
+    # A node on Tailscale may still report in once it has its own redirect.
+    for n in "${silent[@]+"${silent[@]}"}"; do
+        if tsfb_active_for "${RL_IP[$n]:-none}"; then answering+=("$n"); fi
+    done
 
     local -a waiting=()
     if [[ "${#answering[@]}" -gt 0 ]]; then
@@ -626,6 +634,9 @@ relink_server_auto() {
             elif tsfb_active_for "${RL_IP[$n]:-none}"; then
                 relink_log "${n} NotReady for ${down}s: it is reached over Tailscale from here, but it doesn't reach this server (run 'nodeyard relink-watch install' on it)"
                 answering=""
+                # The redirect is only this half; if this server's own port is
+                # what's stuck, resetting it is what lets the node back in.
+                silent+=("$n")
             elif [[ "${RL_ANSWERS[$n]:-0}" -eq 1 ]]; then
                 relink_log "${n} NotReady for ${down}s: cleared stale network entries; it answers, but its kubelet doesn't (k3s-agent stopped there?)"
                 answering=""
