@@ -9,9 +9,18 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Changed
 
+- **The address you set for a machine is the one that is used.** An address typed under Nodes > Connections is now the one the dashboard checks, reads the node agent at, opens terminals to and shows, before any address it finds by itself. Host names work there and when adding a device, not only IP addresses.
+- **"Status unknown" says what is wrong.** A node Kubernetes hasn't heard from is shown as *Up, not reporting* (the machine answers) or *Offline* (nothing answers), and only as *Status unknown* until it has been checked.
+
 - **The public model API on 443 shares the port with the tailnet dashboard.** The dashboard's tailnet-only address stays plain `https://NAME.ts.net/`; the model API is mounted at `/v1` and the control API at `/api/v1` beside it. Internet (Funnel) visitors get only those two: the dashboard answers 404 to any request through the tailnet address that Tailscale didn't sign with a tailnet person (`Tailscale-User-Login`), so tagged devices use the http:// address there. Only a public dashboard on 443 still moves the tailnet address to 9443, and an earlier move to 9443 goes back on the next `public on` / Save ports. Settings shows the Dashboard port picker only while the dashboard is public.
 
 ### Added
+
+- **Tailscale as a fallback for the LAN.** While a node's LAN address doesn't answer but its Tailscale address does, its cluster traffic goes through Tailscale, so it stays Ready and can run models; it goes back when the LAN works again:
+  - on by default where Tailscale and the reconnect timer are; `nodeyard tailscale-fallback status|on|off`, or the setting `network.tailscale-fallback`;
+  - a machine must prove itself with a certificate from this cluster first;
+  - both the server and the worker need this version: `sudo nodeyard relink-watch install --all` on the server sets up every Ready node.
+- **Workers report a changed address by themselves.** When the router gives a worker another IP address, its reconnect timer puts the new one in the k3s service and restarts `k3s-agent`, so the server and the dashboard use it. The server's own address is never changed.
 
 - **Compressed requests.** `/api/v1` takes gzip `POST` bodies from clients that use the server API key (`Content-Encoding: gzip` or `Content-Type: application/gzip`), so small clients on mobile data (like the ESP32 terminal) send less. Unpacking stops at the route's normal size limit, and sign-in and browser-session requests are never unpacked.
 - **Public ports in Settings.** Dashboard > Settings > Public access has Model API and Dashboard port pickers (443, 8443, 10000), and `sudo nodeyard public port --api 443 --dashboard 8443` does the same from the shell. Whatever is public moves to the new port at once. Saving 443 from the tailnet https:// page warns first and then opens the page at its new :9443 address.
@@ -120,6 +129,11 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Fixed
 
+- **Controls that didn't reach the server.** Every address, field and job name the pages use is now checked against the server by a test. Found and fixed on the way:
+  - **Tune every machine "just until the next restart"** was kept for good, because the choice was sent where the server didn't read it;
+  - the place in a video wasn't saved when the page was closed while it played;
+  - playlists, music forwarding, settings, deleting an API or a chat, and unloading a chat gave no message when the server refused, so they looked saved;
+  - any change that gets no answer from the server now says so.
 - **Request bodies the dashboard answers without reading.** Refused or unneeded request bodies (for example no API key, sign-in refused, or signing out) could be left on a kept-open connection, so the next request on it failed or was misread. Behind a proxy such as Tailscale that connection may be shared, so please update. The dashboard now skips what's left of a body, or closes the connection, before it reads another request.
   - bodies sent in chunks (`Transfer-Encoding`) were never read properly and now get 411, and an unclear `Content-Length` gets 400; both close the connection.
 

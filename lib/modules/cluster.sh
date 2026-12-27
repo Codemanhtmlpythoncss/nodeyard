@@ -451,6 +451,44 @@ cluster_node_reachable() {
     return 1
 }
 
+# cluster_node_sh NODE NAME SCRIPT -- run a shell script as root on NODE itself
+# with a helper pod, and print its output. Fails if the script does.
+cluster_node_sh() {
+    local node="$1" pod="$2-$1" ns="nodeyard-helper" manifest rc=0 phase t0=$SECONDS
+    kctl create namespace "$ns" >/dev/null 2>&1 || true
+    kctl -n "$ns" delete pod "$pod" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+    manifest="$(ny_mktemp)"
+    cat >"$manifest" <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: ${pod}, namespace: ${ns}}
+spec:
+  restartPolicy: Never
+  hostPID: true
+  nodeName: ${node}
+  tolerations: [{operator: Exists}]
+  containers:
+  - name: r
+    image: busybox:1.36
+    securityContext: {privileged: true}
+    command: ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "sh", "-c", $(jq -Rs . <<<"$3")]
+YAML
+    kctl apply -f "$manifest" >/dev/null 2>&1 || rc=1
+    rm -f -- "$manifest"
+    while ((rc == 0)); do
+        phase="$(kctl -n "$ns" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+        [[ "$phase" == Succeeded ]] && break
+        if [[ "$phase" == Failed ]] || ((SECONDS - t0 > 120)); then
+            rc=1
+            break
+        fi
+        sleep 1
+    done
+    kctl -n "$ns" logs "$pod" 2>/dev/null || true
+    kctl -n "$ns" delete pod "$pod" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    return "$rc"
+}
+
 # cluster_restart_local_services -- restart every active nodeyard-* systemd service on THIS machine.
 # --no-block so restarting nodeyard-dashboard (which may be running this) returns at once.
 cluster_restart_local_services() {

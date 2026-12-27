@@ -441,6 +441,7 @@ class Terminals:
         out = [{"id": "local", "name": host, "kind": "server", "online": True, "status": "this server", "address": "",
                 "methods": ["local"] if ok else [], "note": "" if ok else "No terminal user is set."}]
         used = set()
+        conn = getattr(self.ctx, "connections", None)
         my_ips = set((me or {}).get("ips") or [])
         for n in nodes:
             name = n.get("name", "")
@@ -454,14 +455,21 @@ class Terminals:
                 used.add(id(peer))
                 ts = peer["ips"][:1] + [a for a in ts if a not in peer["ips"][:1]]
             this = name == host or bool(my_ips & set(ts + lan))
-            address = (ts or lan or [""])[0]
+            typed = conn.typed(name) if conn else {}      # an address typed in Connections goes first
+            ts = [a for a in [typed.get("tailscale")] if a] + [a for a in ts if a != typed.get("tailscale")]
+            lan = [a for a in [typed.get("lan")] if a] + [a for a in lan if a != typed.get("lan")]
+            if typed.get("preference") == "lan" or (typed.get("lan") and not typed.get("tailscale") and typed.get("preference") != "tailscale"):
+                addresses = lan + ts
+            else:
+                addresses = ts + lan
+            address = (addresses or [""])[0]
             methods = ((["kube"] if ok else []) + ["root", "diagnose"]) if can_kube else []
             if can_ssh and address and not this:
                 methods.append("ssh")
             out.append({"id": "node:" + name, "name": name, "kind": "node", "ready": bool(n.get("ready")),
                         "online": bool(n.get("ready")) or bool(peer and peer["online"]),
                         "status": n.get("status", ""), "reason": n.get("ready_reason", "") if not n.get("ready") else "",
-                        "address": address, "addresses": ts + lan, "tailnet": (peer or {}).get("name", ""),
+                        "address": address, "addresses": addresses, "tailnet": (peer or {}).get("name", ""),
                         "tailnet_online": (peer or {}).get("online"), "os": n.get("os", ""), "this_server": this, "methods": methods,
                         "note": "" if can_kube else "Node shells need kubectl on this server."})
         for p in sorted(peers, key=lambda p: (not p["online"], p["name"].lower())):

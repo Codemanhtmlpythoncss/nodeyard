@@ -97,7 +97,7 @@ class AgentPoller:
         self.conns = {}         # agent address -> {"lock", "conn"}: kept alive between reads
         self.oom_base = {}      # node -> oom_kill count when first seen
         self.installed = False
-        self.fallback = None    # node name -> other verified addresses (connections.py), tried when the pod IP doesn't answer
+        self.targets = None     # (node name, pod IP) -> the addresses to use, in order (connections.py): typed ones first
 
     def _token(self):
         try:
@@ -144,18 +144,18 @@ class AgentPoller:
             return None
 
     def _fetch_any(self, node, ip, token):
-        """The agent through its pod address, else through the node's other verified addresses (e.g. Tailscale)."""
-        data = self._fetch(ip, token)
-        if data is None and self.fallback:
+        """(numbers, address that gave them): the addresses set for the node in order, or just the pod's own."""
+        addresses = [ip]
+        if self.targets:
             try:
-                others = [a for a in self.fallback(node) if a != ip][:2]
+                addresses = self.targets(node, ip) or [ip]
             except Exception:  # noqa: BLE001
-                others = []
-            for other in others:
-                data = self._fetch(other, token)
-                if data is not None:
-                    break
-        return data
+                pass
+        for address in addresses[:3]:
+            data = self._fetch(address, token)
+            if data is not None:
+                return data, address
+        return None, ""
 
     def annotate(self, state):
         """Ask every agent pod and add each node's summary as node["hw"]."""
@@ -166,11 +166,11 @@ class AgentPoller:
         if not pods or not token:
             return
         futs = {p["node"]: self.pool.submit(self._fetch_any, p["node"], p["ip"], token) for p in pods if p["status"] == "Running" and p["ip"] and p["node"]}
-        fresh = {}
+        fresh, via = {}, {}
         for node, fut in futs.items():
-            data = fut.result()
+            data, address = fut.result()
             if data:
-                fresh[node] = data
+                fresh[node], via[node] = data, address
         with self.lock:
             self.payloads = fresh
             for node, data in fresh.items():
@@ -179,6 +179,7 @@ class AgentPoller:
             data = fresh.get(n["name"])
             if data:
                 n["hw"] = summarise(data)
+                n["agent_address"] = via[n["name"]]
                 base = self.oom_base.get(n["name"], 0)
                 n["hw"]["oom_new"] = max(0, (n["hw"].get("oom_kills") or 0) - base)
         state["agents"]["ready"] = len(fresh)

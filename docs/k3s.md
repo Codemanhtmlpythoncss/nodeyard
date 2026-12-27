@@ -167,6 +167,45 @@ removes it. On a machine set up before this, `sudo nodeyard doctor --fix`
 dialog, **Reconnect** does the same for one node, and **Reconnect missing
 nodes** does it for all of them.
 
+### When a node is only reachable over Tailscale
+
+Everything in the cluster uses each node's LAN address. When a machine is on
+another network, or its LAN path is broken, it shows "Status unknown" and no
+model can run on it, even if Tailscale still reaches it. The same 20-second
+timer fixes that: while a node's LAN address doesn't answer but its Tailscale
+address does, its cluster traffic (Kubernetes, the pod network, the node
+agent) goes through Tailscale. When the LAN has answered three checks in a
+row, it goes back.
+
+- It is on by default on machines with Tailscale and the timer.
+  `sudo nodeyard tailscale-fallback off` turns it off and removes its
+  redirects; `nodeyard tailscale-fallback status` shows which path each
+  machine is on.
+- **Both ends need it.** Each machine decides for itself, so the server and
+  the worker must both have this version and the timer. `sudo nodeyard
+  relink-watch install --all` on the server sets up every Ready node. On a
+  node that isn't Ready, run `sudo nodeyard relink-watch install` there once.
+- A machine must prove who it is (a certificate signed by this cluster, for
+  that node) before Tailscale is used for it.
+- Only TCP and the pod network's own packets are redirected. Ping isn't, so
+  it still tells you about the real LAN.
+- Tailscale can be slower than a LAN, and much slower when it has to relay
+  (DERP), so a model split across it runs slower.
+
+### When a worker's address changes
+
+k3s is installed with the node's address in its service (`--node-ip`). If the
+router later gives a worker another address, the timer on that worker writes
+the new one into the service and restarts `k3s-agent`, which tells the server.
+It waits until the new address has been the same for a few checks, only
+touches an address nodeyard's own installation wrote there, and logs to
+`journalctl -t nodeyard-relink`.
+
+The server's address is never changed: every worker is set up with it. Give
+the server a fixed address (a DHCP reservation in the router, or a static
+one). If the server loses the address it was installed with, it says so in the
+journal.
+
 ## Removing k3s
 
 ```bash

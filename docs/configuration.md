@@ -67,6 +67,7 @@ Every change is backed up and can be undone with `sudo nodeyard undo --last`.
 | `node-range` | range | Addresses reserved for nodes |
 | `lb-range` | range | Addresses reserved for load-balanced services |
 | `interface` | interface | Default ethernet interface for cluster traffic |
+| `tailscale-fallback` | true / false | Reach other nodes over Tailscale while their LAN address doesn't answer (default true); see [k3s.md](k3s.md) |
 
 Ranges are written `FIRST-LAST`, e.g. `192.168.1.100-192.168.1.250`.
 

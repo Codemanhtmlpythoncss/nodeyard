@@ -174,7 +174,7 @@
     if (!window.confirm("Set " + jobs.length + " machine" + (jobs.length === 1 ? "" : "s") + " to performance for the fastest AI?\n\n• CPU governor → performance\n• GPU power → each card’s maximum\n• Energy/platform preference → performance\n\n" + (keep ? "These are kept after a reboot (“Reset all” undoes them)." : "These apply only until the next restart.") + "\nThey run warmer and the fan is louder under load; the chips still slow themselves before overheating. Overclocking is NOT changed here.")) return;
     let ok = 0; const failed = [];
     for (const j of jobs) {
-      const r = await post("/api/tune/apply", { node: j.node, settings: j.settings, confirm: true, persist: keep });
+      const r = await post("/api/tune/apply", { node: j.node, settings: Object.assign({}, j.settings, { persist: keep }), confirm: true });
       if (r && r.ok) ok++; else failed.push(j.node);
     }
     toast("Performance applied to " + ok + " machine" + (ok === 1 ? "" : "s") + (keep ? ", kept after reboot" : " until the next restart") + (failed.length ? "; couldn’t on: " + failed.join(", ") : "") + ".");

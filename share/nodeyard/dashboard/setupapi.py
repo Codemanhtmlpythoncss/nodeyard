@@ -1,12 +1,14 @@
 """Read-only SSH host-key probing for the one-host device setup wizard."""
 import ipaddress
 import re
+import socket
 import subprocess
 
 
 TS_NET = ipaddress.ip_network("100.64.0.0/10")
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8"}
 FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/=]+$")
+HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$")
 
 
 class SetupError(Exception):
@@ -26,6 +28,32 @@ def private_ipv4(value):
     return str(address)
 
 
+def target_host(value):
+    """Return the normalized typed host and its checked private IPv4 target."""
+    value = str(value or "").strip()
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        address = private_ipv4(value)
+        return address, address
+
+    host = value.lower()
+    if host.endswith("."):
+        host = host[:-1]
+    if not HOST_RE.fullmatch(host) or host.startswith("localhost"):
+        raise SetupError("Enter a private LAN or Tailscale IPv4 address or a valid host name.")
+    try:
+        records = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise SetupError("Couldn't find %s on the network (DNS/mDNS/MagicDNS). Use its IP address instead." % host)
+    addresses = [private_ipv4(record[4][0]) for record in records if record[0] == socket.AF_INET]
+    if not addresses:
+        raise SetupError("Couldn't find %s on the network (DNS/mDNS/MagicDNS). Use its IP address instead." % host)
+    return host, addresses[0]
+
+
 def parse_key_fingerprints(output):
     found = []
     for line in (output or "").splitlines():
@@ -40,7 +68,7 @@ def parse_key_fingerprints(output):
 
 
 def probe_host(host, port=22):
-    host = private_ipv4(host)
+    host, address = target_host(host)
     if isinstance(port, bool):
         raise SetupError("The SSH port must be between 1 and 65535.")
     try:
@@ -50,7 +78,7 @@ def probe_host(host, port=22):
     if not 1 <= port <= 65535:
         raise SetupError("The SSH port must be between 1 and 65535.")
     try:
-        scanned = subprocess.run(["ssh-keyscan", "-T", "6", "-p", str(port), host],
+        scanned = subprocess.run(["ssh-keyscan", "-T", "6", "-p", str(port), address],
                                  capture_output=True, text=True, timeout=8, env=ENV)
     except (OSError, subprocess.SubprocessError) as error:
         raise SetupError("Couldn't read the SSH host key: %s" % (getattr(error, "strerror", None) or error), 502)
@@ -64,7 +92,7 @@ def probe_host(host, port=22):
     options = parse_key_fingerprints(fingerprints.stdout)
     if not options:
         raise SetupError("The SSH server didn't present a key Nodeyard could verify.", 502)
-    return {"host": host, "port": port, "fingerprints": options,
+    return {"host": host, "address": address, "port": port, "fingerprints": options,
             "suggested": next((item["fingerprint"] for item in options if item["algorithm"] == "ED25519"), options[0]["fingerprint"])}
 
 

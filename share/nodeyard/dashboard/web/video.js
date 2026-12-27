@@ -341,10 +341,9 @@
   // save the position if the page is closed mid-watch (timeupdate only fires every 4s)
   window.addEventListener("beforeunload", () => {
     if (!vEl || !VD.nowItem || !isFinite(vEl.duration) || vEl.duration <= 0) return;
-    try {
-      const body = JSON.stringify({ item_id: VD.nowItem, episode_id: VD.nowEp || "", time: vEl.currentTime || 0, duration: vEl.duration });
-      navigator.sendBeacon && navigator.sendBeacon("/api/video/progress", new Blob([body], { type: "application/json" }));
-    } catch (e) {}
+    // (not sendBeacon: it can't send the X-Nodeyard header, and the server refuses a POST without it)
+    fetch("/api/video/progress", { method: "POST", keepalive: true, credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Nodeyard": "1" },
+      body: JSON.stringify({ item_id: VD.nowItem, episode_id: VD.nowEp || "", time: vEl.currentTime || 0, duration: vEl.duration }) }).catch(() => {});
   });
 
   async function load() { try { const r = await getJSON("/api/video"); VD.data = r && r.library ? r : { library: [] }; } catch (e) { VD.data = { library: [] }; } return VD.data; }

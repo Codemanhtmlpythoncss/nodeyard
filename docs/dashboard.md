@@ -103,6 +103,12 @@ missing after its network cable was unplugged and plugged back in,
 brings it back without a reboot. See "When a node drops off after its cable
 was unplugged" in [k3s.md](k3s.md).
 
+A node Kubernetes hasn't heard from is one of three things, and the page says
+which: **Up, not reporting** (the machine answers, Kubernetes on it doesn't),
+**Offline** (nothing answers at any of its addresses), or **Status unknown**
+(not checked yet). A node reached over Tailscale because its LAN address
+doesn't answer is marked **via Tailscale**.
+
 Also: search everything with `Ctrl K` or `/` (names, IP addresses, ports),
 numbers `1`-`9` and `0` switch sections, `r` refreshes, `Space` pauses live
 updates, `t` switches theme, `?` lists the shortcuts. Click any address to
@@ -440,7 +446,8 @@ uses.
   or turn failover off. The dashboard reads a node agent through the other verified address when its usual one fails.
 - **Settings** (per device): automatic discovery, following address changes, failover, monitoring, the check interval
   and timeout, each path on or off, and a manual address or host name per path. A manual address is never replaced
-  automatically and only shows as working once it answers. **Reset everything to automatic discovery** returns to the
+  automatically and only shows as working once it answers. It is the address the dashboard then checks, reads the node
+  agent at, opens terminals to and shows for that machine. **Reset everything to automatic discovery** returns to the
   defaults.
 - Settings and the last known addresses are kept in `/var/lib/nodeyard/dashboard/devices.json`.
 

@@ -370,7 +370,8 @@
   };
 
   async function post(url, body) {
-    try { const r = await postJSON(url, body || {}); if (!r.ok) toast(r.error || "That didn't work."); return r; } catch (e) { return { ok: false }; }
+    try { const r = await postJSON(url, body || {}); if (!r.ok) toast(r.error || "That didn't work."); return r; }
+    catch (e) { toast(e.message || "Couldn't reach the dashboard server."); return { ok: false }; }
   }
   const readFile = (file) => new Promise((resolve, reject) => { const fr = new FileReader(); fr.onload = () => resolve(fr.result); fr.onerror = reject; fr.readAsDataURL(file); });
 

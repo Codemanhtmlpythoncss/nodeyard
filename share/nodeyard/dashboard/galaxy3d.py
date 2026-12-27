@@ -182,7 +182,8 @@ class Galaxy3D:
             mine = [g for g in guests if g["node"] == name]
             # its physical addresses: the wired cluster one first, then Wi-Fi; Tailscale in the hover card
             f = nics.get(name) or {"lan": [], "tailscale": []}
-            phys = [n.get("internal_ip", "")] if n.get("internal_ip") else []
+            first = n.get("address") if n.get("address_path") == "lan" else n.get("internal_ip")     # (the one in use)
+            phys = [first] if first else []
             phys += [("wifi " if a.get("wireless") else "") + a["address"] for a in f["lan"] if a["address"] not in phys]
             ts = [a["address"] for a in f["tailscale"]]
             nodes.append({"id": "pve:" + name, "kind": "pvehost", "label": name, "ip": " · ".join(phys), "parent": "sw", "measured": rx is not None,

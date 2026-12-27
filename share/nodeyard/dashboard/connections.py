@@ -15,11 +15,16 @@ Each path is checked on its own by connecting to what the dashboard really uses 
 (port 9093) and, to tell "machine up, agent down" apart from "unreachable", the kubelet (port 10250). Checks run in
 parallel with short timeouts, so one offline device doesn't slow the others. ICMP ping is not used: a firewall that
 drops ping says nothing about whether the services work.
+
+The address checked here is the one the dashboard uses (targets) and shows (annotate): one you typed goes first and is
+never swapped for a discovered one.
 """
 import concurrent.futures
+import errno
 import ipaddress
 import json
 import os
+import random
 import re
 import socket
 import tempfile
@@ -34,6 +39,9 @@ DEFAULT_SETTINGS = {"discovery": True, "auto_update": True, "failover": True, "p
                     "interval": 60, "timeout": 2.0, "lan_enabled": True, "tailscale_enabled": True, "lan_override": "", "tailscale_override": ""}
 PATHS = ("lan", "tailscale")
 TICK = 15
+# Source ports that `nodeyard tailscale-fallback` never redirects (TSFB_PORTS in lib/modules/tsfallback.sh). Without them
+# a check of a LAN address would travel over Tailscale while the fallback is on, and call the LAN fine.
+DIRECT_PORTS = (28100, 28299)
 
 
 class ConnectionError_(Exception):
@@ -95,6 +103,8 @@ def discover(node):
         if a.get("type") in ("InternalIP", "ExternalIP"):
             address = a.get("address", "")
             add("tailscale" if is_tailscale(address) else "lan", address, "", False, "Kubernetes " + a["type"])
+    if is_tailscale(node.get("tailscale_ip") or ""):      # what the machine itself reported (nodeyard/tailscale-ip)
+        add("tailscale", node["tailscale_ip"], "", False, "Kubernetes")
     return found
 
 
@@ -108,15 +118,30 @@ def tcp_probe(address, port, timeout):
         return False, None, (e.strerror or str(e) or e.__class__.__name__)[:120]
 
 
+def direct_probe(address, port, timeout):
+    """tcp_probe for a Wi-Fi/LAN address, kept off the Tailscale fallback's redirect (see DIRECT_PORTS)."""
+    for _ in range(4):
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((address, port), timeout=timeout, source_address=("", random.randint(*DIRECT_PORTS))):
+                return True, round((time.monotonic() - t0) * 1000, 1), ""
+        except OSError as e:
+            if e.errno not in (errno.EADDRINUSE, errno.EADDRNOTAVAIL):      # (that source port is taken: try another)
+                return False, None, (e.strerror or str(e) or e.__class__.__name__)[:120]
+    return tcp_probe(address, port, timeout)
+
+
 class Connections:
     def __init__(self, store, state_dir, probe=None, clock=time.time, demo=False):
         self.store = store
         self.path = os.path.join(state_dir, "devices.json")
         self.probe = probe or (self._demo_probe if demo else tcp_probe)
+        self.lan_probe = probe or (self._demo_probe if demo else direct_probe)
         self.clock = clock
         self.lock = threading.RLock()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=12, thread_name_prefix="nodeyard-connections")
         self.records = self._load()
+        self.live = {}            # node name -> the id of its current record (an old record can have the same name)
         self.stop = threading.Event()
         self.thread = None
         self.active = None        # plugins.py: is device monitoring turned on?
@@ -170,10 +195,11 @@ class Connections:
         """Discover addresses and check every path that is due (or every path of FORCE_IDS)."""
         now = self.clock() if now is None else now
         nodes = (self.store.snapshot().get("state") or {}).get("nodes") or []
-        jobs = []
+        jobs, live = [], {}
         with self.lock:
             for node in nodes:
                 rec = self._record(node)
+                live[rec["name"]] = rec["id"]
                 s = rec["settings"]
                 rec["k8s_ready"] = bool(node.get("ready"))
                 detected = discover(node) if s["discovery"] else {"lan": [], "tailscale": []}
@@ -205,8 +231,9 @@ class Connections:
                     due = p["checked_at"] is None or now - p["checked_at"] >= s["interval"] or (force_ids and rec["id"] in force_ids)
                     if s["monitor"] and due or (force_ids and rec["id"] in force_ids):
                         jobs.append((rec["id"], path, candidate, float(s["timeout"])))
+            self.live = live
         results = {}
-        futs = {(rid, path): self.pool.submit(self._check, address, timeout) for rid, path, address, timeout in jobs}
+        futs = {(rid, path): self.pool.submit(self._check, address, timeout, path) for rid, path, address, timeout in jobs}
         for key, fut in futs.items():
             try:
                 results[key] = fut.result(timeout=30)
@@ -223,8 +250,9 @@ class Connections:
             self._save()
         return len(jobs)
 
-    def _check(self, address, timeout):
-        return {"agent": list(self.probe(address, AGENT_PORT, timeout)), "kubelet": list(self.probe(address, KUBELET_PORT, timeout))}
+    def _check(self, address, timeout, path="lan"):
+        probe = self.lan_probe if path == "lan" else self.probe
+        return {"agent": list(probe(address, AGENT_PORT, timeout)), "kubelet": list(probe(address, KUBELET_PORT, timeout))}
 
     def _apply(self, rec, path, r, now):
         p, s = rec[path], rec["settings"]
@@ -272,26 +300,76 @@ class Connections:
 
     # -- what other parts and the pages use ----------------------------------------------------------------------
 
-    def candidates(self, node_name):
-        """Addresses to reach a node's agent, best first (for the agent poller's failover)."""
+    def _current(self, node_name):
+        """The record of the node called NODE_NAME: the live one, not an old one that had the same name."""
+        rec = self.records.get(self.live.get(node_name) or "")
+        return rec or next((r for r in self.records.values() if r.get("name") == node_name), None)
+
+    def targets(self, node_name, default=""):
+        """The addresses to reach a node on, in the order to try them. DEFAULT is Kubernetes' own address for it.
+
+        A typed address replaces what was found for that path. The path you prefer goes first (Wi-Fi/LAN unless you chose
+        Tailscale), except that one which failed its last check is tried last. With failover off, only the first is used."""
         with self.lock:
-            rec = next((r for r in self.records.values() if r.get("name") == node_name), None)
-            if not rec or not rec["settings"]["failover"]:
-                return []
-            order = [rec.get("preferred")] + [p for p in PATHS if p != rec.get("preferred")]
-            return [rec[p]["address"] or rec[p]["last_good"] for p in order if p and rec[p].get("state") in ("reachable", "partial") and (rec[p]["address"] or rec[p]["last_good"])]
+            rec = self._current(node_name)
+            if not rec or "settings" not in rec:
+                return [default] if default else []
+            s = dict(DEFAULT_SETTINGS, **rec["settings"])
+            own = "tailscale" if is_tailscale(default) else "lan"
+            order = [p for p in (("tailscale", "lan") if s["preference"] == "tailscale" else PATHS) if s[p + "_enabled"]]
+            groups = []
+            for path in order if s["failover"] else order[:1]:
+                p = rec.get(path) or {}
+                if s[path + "_override"]:
+                    found = [s[path + "_override"]]
+                else:
+                    found = [default if path == own else "", p.get("address") or p.get("last_good") or ""]
+                groups.append((p.get("state") == "unreachable", found))
+        ordered = [a for _down, found in sorted(groups, key=lambda g: g[0]) for a in found if a]
+        out = list(dict.fromkeys(ordered))      # (each address once)
+        return out or ([default] if default else [])
+
+    def typed(self, node_name):
+        """{'lan': ADDRESS, 'tailscale': ADDRESS, 'preference': ...}: what someone chose for this node ('' = automatic)."""
+        with self.lock:
+            s = dict(DEFAULT_SETTINGS, **((self._current(node_name) or {}).get("settings") or {}))
+        out = {path: s[path + "_override"] if s[path + "_enabled"] else "" for path in PATHS}
+        return dict(out, preference=s["preference"])
+
+    def annotate(self, state):
+        """Put the address in use on every node: node["address"] (the one its agent answered on, else the first that would
+        be tried), its path, whether it was typed, and what the last check of both paths said (node["reach"])."""
+        checking = self.active is None or self.active()
+        for n in state.get("nodes") or []:
+            name = n.get("name", "")
+            address = n.get("agent_address") or (self.targets(name, n.get("internal_ip") or "") or [""])[0]
+            typed = self.typed(name)
+            path = next((p for p in PATHS if typed[p] and typed[p] == address), "")
+            n.update(address=address, address_typed=bool(path), address_path=path or ("tailscale" if is_tailscale(address) else "lan"))
+            with self.lock:
+                rec = self._current(name)
+                n["reach"] = (rec or {}).get("status", "unknown") if checking else "unknown"
 
     def view(self):
         nodes = {n.get("name") for n in ((self.store.snapshot().get("state") or {}).get("nodes") or [])}
         with self.lock:
-            out = [json.loads(json.dumps(r)) for r in self.records.values() if r.get("name") in nodes]
+            out = [dict(json.loads(json.dumps(r)), current=self.live.get(r.get("name"), r.get("id")) == r.get("id"))
+                   for r in self.records.values() if r.get("name") in nodes]
         return sorted(out, key=lambda r: r.get("name", ""))
 
+    def _editable(self, did):
+        """The record DID, if it is a node's current one: an old record is never checked, so changing it would do nothing."""
+        rec = self.records.get(str(did))
+        if not rec:
+            raise ConnectionError_("No such device.", 404)
+        if self.live.get(rec.get("name"), rec.get("id")) != rec.get("id"):
+            raise ConnectionError_("This is an old record of %s, which is no longer used. Change the other row, and remove this one." % rec.get("name"), 409)
+        return rec
+
     def update(self, did, body):
+        did = str(did)
         with self.lock:
-            rec = self.records.get(str(did))
-            if not rec:
-                raise ConnectionError_("No such device.", 404)
+            rec = self._editable(did)
             s = dict(rec["settings"])
             if body.get("reset") is True:
                 s = dict(DEFAULT_SETTINGS)
@@ -330,8 +408,7 @@ class Connections:
 
     def test(self, did):
         with self.lock:
-            if str(did) not in self.records:
-                raise ConnectionError_("No such device.", 404)
+            self._editable(did)
         self.tick(force_ids={str(did)})
         with self.lock:
             return json.loads(json.dumps(self.records[str(did)]))
@@ -345,6 +422,8 @@ class Connections:
             rec = self.records.pop(str(did), None)
             if rec is None:
                 raise ConnectionError_("No such device.", 404)
+            if self.live.get(rec.get("name")) == str(did):
+                del self.live[rec["name"]]
             self._save()
             return rec.get("name", "")
 
@@ -406,8 +485,10 @@ def register(ctx, args):
     c = Connections(store, state_dir, demo=demo)
     ctx.connections = c
     agents = getattr(store, "agents", None)
-    if agents is not None and hasattr(agents, "fallback"):
-        agents.fallback = c.candidates
+    if agents is not None and hasattr(agents, "targets"):
+        agents.targets = c.targets
+    if hasattr(store, "state_hooks"):
+        store.state_hooks.append(c.annotate)
 
     def fail(h, e):
         h._json({"ok": False, "error": str(e)}, getattr(e, "code", 400))
