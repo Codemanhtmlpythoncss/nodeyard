@@ -105,6 +105,38 @@ class FallbackTests(Demo):
         # to a restart of k3s here.
         self.assertRegex((self.root / "var/lib/nodeyard/relink/node-yard-4").read_text(), r"(?m)^answering=$")
 
+    def down(self, *others):
+        """yard-4 is only there over Tailscale and hasn't reported in."""
+        rows = ["yard-1|True|2026-10-06T08:00:00Z|192.168.1.10|{}|192.168.1.10|10.42.0.0/24", *others,
+                "yard-4|Unknown|2026-11-16T08:00:00Z|192.168.1.13|{}|192.168.1.13|10.42.3.0/24"]
+        return ("k3s kubectl get nodes -o jsonpath=*backend-data*\t0\t" + "\\n".join(rows) + "\n"
+                "ip -4 route get 192.168.1.1*\t0\t192.168.1.13 dev wlan0 src 192.168.1.10\n"
+                "k3s kubectl get node yard-4 -o jsonpath=*InternalIP*\t0\t192.168.1.13 \n"
+                "ping -c1 -W2 yard-4\t0\t\nping -c1 -W2 192.168.1.13\t1\t\nping *192.168.1.13\t1\t\n"
+                + LAN2 + TS4 + STATUS + TS0 + NODES)
+
+    def link_reset(self):
+        f = self.root / "var/lib/nodeyard/relink/server"
+        return bool(f.exists() and re.search(r"(?m)^link=\d+$", f.read_text()))
+
+    def test_a_stuck_port_is_still_reset_for_a_node_that_cannot_reach_back(self):
+        # The redirect is only this server's half: until the node has its own,
+        # switching the stuck port off and on is what lets it report in.
+        self.nodeyard("relink", "--auto", rules=self.down())
+        self.assertTrue(self.link_reset())
+
+    def test_the_port_is_left_alone_while_another_node_answers_on_it(self):
+        other = "yard-2|True|2026-10-06T08:00:00Z|192.168.1.11|{}|192.168.1.11|10.42.1.0/24"
+        self.nodeyard("relink", "--auto", rules="ping *192.168.1.11\t0\t\n" + self.down(other))
+        self.assertFalse(self.link_reset())
+
+    def test_relink_by_hand_resets_the_port_too(self):
+        r = self.nodeyard("--json", "--yes", "relink", rules=self.down())
+        d = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertTrue(d["link_reset"], r.stdout + r.stderr)
+        self.assertFalse(d["restarted_server"])
+        self.assertIn("answers only over Tailscale", r.stdout + r.stderr)
+
     def test_install_on_every_worker(self):
         r = self.nodeyard("--dry-run", "relink-watch", "install", "--all")
         self.assertIn("nodeyard-relink.timer", r.stdout + r.stderr)

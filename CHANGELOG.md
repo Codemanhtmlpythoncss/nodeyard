@@ -19,7 +19,8 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 - **Tailscale as a fallback for the LAN.** While a node's LAN address doesn't answer but its Tailscale address does, its cluster traffic goes through Tailscale, so it stays Ready and can run models; it goes back when the LAN works again:
   - on by default where Tailscale and the reconnect timer are; `nodeyard tailscale-fallback status|on|off`, or the setting `network.tailscale-fallback`;
   - a machine must prove itself with a certificate from this cluster first;
-  - both the server and the worker need this version: `sudo nodeyard relink-watch install --all` on the server sets up every Ready node.
+  - both the server and the worker need this version: `sudo nodeyard relink-watch install --all` on the server sets up every Ready node;
+  - while only the server has it, the server still switches its own stuck port off and on (at most once an hour), which can let the node report in again.
 - **Workers report a changed address by themselves.** When the router gives a worker another IP address, its reconnect timer puts the new one in the k3s service and restarts `k3s-agent`, so the server and the dashboard use it. The server's own address is never changed.
 
 - **Compressed requests.** `/api/v1` takes gzip `POST` bodies from clients that use the server API key (`Content-Encoding: gzip` or `Content-Type: application/gzip`), so small clients on mobile data (like the ESP32 terminal) send less. Unpacking stops at the route's normal size limit, and sign-in and browser-session requests are never unpacked.
