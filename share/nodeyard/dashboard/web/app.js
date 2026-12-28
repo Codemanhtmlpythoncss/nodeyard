@@ -9,6 +9,10 @@
     set(k, v) { try { localStorage.setItem("nodeyard." + k, v); } catch (e) { /* storage blocked */ } },
   };
 
+  // Experience level: beginner, knowledgeable or advanced (theme.js sets it before paint; Settings changes it).
+  const xp = window.NodeyardExperience || { levels: ["beginner", "knowledgeable", "advanced"], mode: () => "knowledgeable", is: (m) => m === "knowledgeable", pick: (v) => v, set: () => false };
+  NY.xp = xp;
+
   const VIEWS = [
     { id: "overview", label: "Overview", icon: "overview", sub: "Your cluster at a glance" },
     { id: "nodes", label: "Nodes", icon: "nodes", sub: "Every machine, its address and its load" },
@@ -971,9 +975,13 @@
   GROUPS.forEach((g) => g.members.forEach((m) => { groupByMember[m] = g; }));
   const groupOf = (id) => groupByMember[id] || null;
   // The sidebar list: each group collapsed to one entry (at its first member's spot), others as-is.
+  // Beginner keeps these pages out of the sidebar (search and links still open them).
+  const EXPERT_VIEWS = new Set(["processes", "workloads", "cleanup", "logs", "tune", "terminal", "pwnforge"]);
   function navList() {
     const out = [];
+    const beginner = xp.is("beginner");
     VIEWS.forEach((v) => {
+      if (beginner && EXPERT_VIEWS.has(v.id) && v.id !== S.view) return;
       const g = groupByMember[v.id];
       if (!g) { out.push(v); return; }
       if (g.members[0] === v.id) out.push({ id: v.id, label: g.label, icon: g.icon, sub: g.sub, group: g });
@@ -1129,7 +1137,11 @@
   function applyRoute() {
     const [v, d] = decodeURIComponent(location.hash.slice(1)).split("!");
     const id = VIEWS.some((x) => x.id === v) ? v : "overview";
-    if (id !== S.view) { if (S.view !== "galaxy") S.prevView = S.view; S.view = id; S.built = null; window.scrollTo(0, 0); }
+    if (id !== S.view) {
+      const wasHidden = EXPERT_VIEWS.has(S.view) || EXPERT_VIEWS.has(id);
+      if (S.view !== "galaxy") S.prevView = S.view; S.view = id; S.built = null; window.scrollTo(0, 0);
+      if (wasHidden && xp.is("beginner")) buildNav();   // a page beginner keeps out of the sidebar shows there while it's open
+    }
     store.set("view", S.view);
     if (S.d) connectStream();
     if (d) { if (d !== S.drawer) { S.drawer = null; if (S.d) openDrawer(d, true); else S.pending = d; } } else if (S.drawer) closeDrawer(true);
@@ -1553,8 +1565,10 @@
   });
 
   NY.ui = { hooks: [], bar, tempClass, nodeState, S, V, $, $$, store, chip, statusChip, ip, card, table, metric, seg, empty, ago, plural, frac, toast, copyText, getJSON, postJSON, setPath, getPath, syncControls,
-    fillSelect, openDrawer, startJob, openJob, aiSummary, load, go, queueRender, removeNode, closeModals };
+    fillSelect, openDrawer, startJob, openJob, aiSummary, load, go, queueRender, removeNode, closeModals, xp, EXPERT_VIEWS };
   buildNav();
+  // A new experience level: rebuild the sidebar and the page, so every view draws its controls for that level.
+  window.addEventListener("nodeyard:experience", () => { buildNav(); renderChrome(); S.built = null; queueRender(); });
   const saved = store.get("view", "overview");
   if (!location.hash && VIEWS.some((v) => v.id === saved)) S.view = saved;
   applyRoute();
@@ -1566,5 +1580,7 @@
   // Start once every page's script has run (they load after this one): data that arrived first would otherwise
   // try to draw a page that doesn't exist yet.
   const boot = () => start().then(() => { if (S.pending) { openDrawer(S.pending, true); S.pending = null; } });
+  // The level is saved on the server, so a browser that last saw another level catches up as soon as the page opens.
+  getJSON("/api/settings/experience").then((r) => { if (r && r.experience && r.experience !== xp.mode()) xp.set(r.experience); }).catch(() => { /* keep this browser's level */ });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();
 })();

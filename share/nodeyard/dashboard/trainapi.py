@@ -1762,7 +1762,7 @@ class Trainer:
                 raise TrainError("%s has %.0f GB of free disk; this run needs about %.0f GB. Select fewer datasets or a "
                                  "smaller base model, or free up space." % (pick["machine"], pick["disk_free_gb"], need), 409)
             options = ["--base", base, "--sft", ",".join(sft), "--dpo", ",".join(dpo),
-                       "--max-examples", str(limit), "--epochs", repr(epochs)]
+                       "--max-examples", str(limit), "--epochs", repr(epochs)] + self._finetune_extra(body)
             log_path = os.path.join(self.logs_dir, "%s-%d.log" % (name, int(time.time())))
             open(log_path, "a").close()
             self.job = {"model": name, "log": log_path, "started": time.time(), "resume": False, "data": [], "settings": {},
@@ -1775,6 +1775,36 @@ class Trainer:
             self.thread.start()
             self._prune_logs()
             return {"model": name, "machine": pick["machine"], "base": base}
+
+    # The Advanced level's fine-tune knobs: (body key, flag, type, lowest, highest). Left out, finetune_lora.py's
+    # own defaults stand (context 2048, learning rates 2e-4 and 5e-6, LoRA rank 16, 16 accumulated batches).
+    FINETUNE_EXTRA = (("context", "--context", int, 256, 32768),
+                      ("learning_rate", "--learning-rate", float, 1e-7, 1e-2),
+                      ("dpo_learning_rate", "--dpo-learning-rate", float, 1e-8, 1e-3),
+                      ("lora_r", "--lora-r", int, 1, 256),
+                      ("grad_accum", "--grad-accum", int, 1, 256))
+    FINETUNE_LABELS = {"context": "Context length", "learning_rate": "Learning rate",
+                       "dpo_learning_rate": "Preference learning rate", "lora_r": "LoRA rank", "grad_accum": "Accumulated batches"}
+
+    def _finetune_extra(self, body):
+        out = []
+        for key, flag, kind, lo, hi in self.FINETUNE_EXTRA:
+            v = body.get(key)
+            if v in (None, ""):
+                continue
+            label = self.FINETUNE_LABELS[key]
+            try:
+                if isinstance(v, bool):
+                    raise ValueError
+                n = kind(v)
+                if kind is int and n != float(v):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise TrainError("%s must be a%s number." % (label, " whole" if kind is int else ""))
+            if not (lo <= n <= hi):
+                raise TrainError("%s must be between %g and %g." % (label, lo, hi))
+            out += [flag, str(n) if kind is int else repr(n)]
+        return out
 
     def _run_finetune(self, job, say, reattach):
         try:
