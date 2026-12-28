@@ -915,11 +915,31 @@
         (p.available ? "" : ' <span class="faint">(' + esc(needsBridge ? "Connect your computer first" : p.why) + ")</span>") + "</span></label>";
     }).join(""));
   };
+  // A model stuck in a loop makes the same calls over and over (A A A, or A B A B): show such a run once, with a count.
+  const toolKey = (x) => x.name + "\u0000" + (x.summary || "");
+  function groupTools(list) {
+    const out = [];
+    for (let i = 0; i < list.length;) {
+      let period = 1, times = 1;
+      for (let p = 1; p <= 3 && i + 2 * p <= list.length; p++) {
+        let k = 1;
+        while (i + (k + 1) * p <= list.length && list.slice(i + k * p, i + (k + 1) * p).every((x, j) => toolKey(x) === toolKey(list[i + j]))) k++;
+        if (k > 1 && k * p > period * times) { period = p; times = k; }
+      }
+      for (let j = 0; j < period; j++) out.push({ first: list[i + j], last: list[i + (times - 1) * period + j], count: times });
+      i += period * times;
+    }
+    return out;
+  }
+  // Notes from the AI's helper (it stopped a loop, hit the step limit, compressed the context...): shown under the answer.
+  const notesHTML = (m) => (m.notes || []).map((n) => '<div class="agent-note' + (n.stop ? " stop" : "") + '" role="status"><svg class="icon"><use href="#i-warn"/></svg><span>' + esc(n.text) + "</span></div>").join("");
   const toolsHTML = (m) => {
     if (!m.agent) return "";
     const todo = m.todos && m.todos.length ? '<div class="toolcard todo"><b>Tasks</b>' + m.todos.map((x) => '<div class="' + esc(x.status) + '">' + (x.status === "completed" ? "☒ " : x.status === "in_progress" ? "◐ " : "☐ ") + esc(x.content) + "</div>").join("") + "</div>" : "";
-    const cards = (m.tools || []).map((x) => '<details class="toolcard ' + (x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b> <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (x.status === "running" ? "running…" : "")) + "</span></summary>" +
-      (x.text ? "<pre>" + esc(x.text) + "</pre>" : "") + (x.diff ? "<pre>" + esc(x.diff.join("\n")) + "</pre>" : "") + "</details>").join("");
+    const cards = groupTools(m.tools || []).map((g) => { const x = g.last, f = g.first;
+      return '<details class="toolcard ' + (x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b>" + (g.count > 1 ? '<span class="tcount" title="The same call, made ' + g.count + ' times">×' + g.count + "</span>" : "") +
+      " <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (x.status === "running" ? "running…" : "")) + "</span></summary>" +
+      (f.text ? "<pre>" + esc(f.text) + "</pre>" : "") + (f.diff ? "<pre>" + esc(f.diff.join("\n")) + "</pre>" : "") + (x !== f && x.text && x.text !== f.text ? "<pre>" + esc(x.text) + "</pre>" : "") + "</details>"; }).join("");
     const p = m.perm, perm = p ? '<div class="permcard"><b>' + esc(p.tool) + "</b>: " + esc(p.reason || "needs your OK") + (p.risk ? '<div class="err">This ' + esc(p.risk) + ".</div>" : "") + (p.command ? "<pre>" + esc(p.command) + "</pre>" : "") + (p.target ? '<div class="mono small">' + esc(p.target) + "</div>" : "") +
       (p.diff ? "<pre>" + esc(p.diff.lines.join("\n")) + "</pre>" : "") + '<div class="row" style="gap:8px;margin-top:8px"><button class="btn primary small" data-ai="agent-allow">Allow</button>' + (p.suggest ? '<button class="btn small" data-ai="agent-always">Allow for this chat</button>' : "") + '<button class="btn small danger" data-ai="agent-deny">Deny</button></div></div>' : "";
     return todo + cards + perm;
@@ -949,20 +969,42 @@
     A.stream = { ctrl, chat: c.id, sid: topts.id, agent: true, queuedAt: 0 }; msg.pending = true; msg.error = ""; msg.lost = null; paintSend(); paintLast();
     const queue = await queueWait(c, topts.body ? t : null);   // a picked-up answer is already on the model
     const t0 = performance.now(); let raf = 0, usage = null, ended = false;
+    // Over the whole answer: tokens written (text, thinking and tool calls) and the time they took, and prompt tokens read.
+    let genTok = 0, genSec = 0, readTok = 0, cachedTok = 0;
     const paint = () => { raf = 0; paintLast(); };
+    // Each model step's text is a paragraph of its own; a step that says exactly what an earlier one said is dropped.
+    const said = new Set(); let segFrom = msg.content.length, newSeg = false;
+    const normText = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
     try {
       for await (const ev of followTurn(Object.assign({}, topts, { signal: ctrl.signal, onState: turnState(msg, () => { if (!raf) raf = requestAnimationFrame(paint); }) }))) {
-        if (ev.type === "text") { if (ev.delta) { queue.end(); liveTok(1); } msg.content += ev.delta; liveRead(msg); }
+        if (ev.type === "text") {
+          if (ev.delta) { queue.end(); liveTok(1); }
+          if (newSeg && ev.delta && msg.content.trim()) { msg.content = msg.content.replace(/\s*$/, "\n\n"); segFrom = msg.content.length; }
+          if (ev.delta) newSeg = false;
+          msg.content += ev.delta; liveRead(msg);
+        }
+        else if (ev.type === "text_end") {
+          const seg = normText(msg.content.slice(segFrom));
+          if (seg && said.has(seg)) msg.content = msg.content.slice(0, segFrom).replace(/\s*$/, "");
+          else if (seg) said.add(seg);
+          newSeg = true;
+        }
         else if (ev.type === "thinking") { if (ev.delta) { queue.end(); liveTok(1); } msg.thinking += ev.delta; }
+        else if (ev.type === "gen") { queue.end(); liveTok(+ev.n || 1); }   // tokens of a tool call being written
+        else if (ev.type === "progress") liveReadTok(readTok + Math.max(0, (+ev.done || 0) - (+ev.cached || 0)));
         else if (ev.type === "tool_use") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary, status: "running" });
         else if (ev.type === "remote_tool") msg.tools.push({ id: ev.id, name: ev.name, summary: ev.summary || "", bridgeName: ev.bridge_name || "", status: "running" });
         else if (ev.type === "tool_result") { const x = msg.tools.find((k) => k.id === ev.id); if (x) { x.status = ev.ok ? "ok" : "bad"; x.result = ev.summary; x.text = (ev.text || "").slice(0, 2500); x.diff = ev.diff ? ev.diff.lines.slice(0, 40) : null; } }
         else if (ev.type === "permission") msg.perm = ev;
         else if (ev.type === "auto_allowed") msg.tools.push({ id: "auto-" + uid(), name: ev.tool, summary: ev.summary, status: "ok", result: "allowed automatically" });
         else if (ev.type === "todos") msg.todos = ev.items;
-        else if (ev.type === "usage") usage = ev;
+        else if (ev.type === "usage") {
+          usage = ev;
+          readTok += Math.max(0, +(ev.read != null ? ev.read : ev.prompt) || 0); cachedTok += +ev.cached || 0; liveReadTok(readTok);
+          if (+ev.completion > 0 && +ev.tok_s > 0) { genTok += +ev.completion; genSec += ev.completion / ev.tok_s; }
+        }
         else if (ev.type === "error") { msg.error = ev.text; if (/stopped in the middle/i.test(ev.text || "")) msg.cut = true; }
-        else if (ev.type === "warn" && !msg.content) msg.content = "_" + ev.text + "_";
+        else if (ev.type === "warn" && ev.text) { msg.notes = msg.notes || []; if (!msg.notes.some((n) => n.text === ev.text)) msg.notes.push({ text: ev.text, stop: ev.stop || "" }); }
         if (ev.type === "done" || ev.type === "exit") ended = true;
         if (!raf) raf = requestAnimationFrame(paint);
       }
@@ -973,9 +1015,10 @@
       queue.end();
       if (ctrl.signal.aborted) { if (TTS.msg === msg) stopReading(); } else liveRead(msg, true);
       msg.pending = false; msg.perm = null; msg.conn = null;
-      if (!msg.error && !msg.content && !msg.tools.length) msg.error = ctrl.signal.aborted ? "Stopped." : "The AI sent an empty answer.";
+      if (!msg.error && !msg.content && !msg.tools.length && !(msg.notes && msg.notes.length)) msg.error = ctrl.signal.aborted ? "Stopped." : "The AI sent an empty answer.";
       if (msg.error === "Stopped." && (msg.content || msg.tools.length)) msg.error = "";
-      msg.meta = [usage && usage.tok_s ? usage.tok_s + " tokens/s" : "", msg.tools.length ? msg.tools.length + " tool call" + (msg.tools.length === 1 ? "" : "s") : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
+      const tps = genSec > 0 ? (genTok / genSec).toFixed(1) : usage && usage.tok_s ? usage.tok_s : 0;
+      msg.meta = [tps ? tps + " tokens/s" : "", readTok ? readTok.toLocaleString() + " tokens read" : "", msg.tools.length ? msg.tools.length + " tool call" + (msg.tools.length === 1 ? "" : "s") : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
       A.stream = null; paintSend(); saveChats(); paintLast(); refreshChat(); refreshLoaded();
       if (!msg.lost) setTimeout(() => { syncBack(c); autoRun(c, msg); }, 50);
     }
@@ -1185,17 +1228,21 @@
   }
   // Live speed of the answer being written, for the line under the box: tokens in the last few seconds.
   function liveTok(n) { const st = A.stream; if (!st || !n) return; st.tok = (st.tok || 0) + n; if (!st.hist) st.hist = [[performance.now(), 0]]; }
+  // Prompt tokens the model has read for the answer being written (text it had read before comes from its cache).
+  function liveReadTok(n) { const st = A.stream; if (st && n >= (st.read || 0)) st.read = n; }
   function liveTpsText(c) {
     const st = A.stream; if (!c) return "";
+    const read = (n) => n ? " · " + n.toLocaleString() + " tokens read" : "";
     if (!st || st.chat !== c.id || !st.hist) {   // nothing being written: the last answer's speed
-      const last = [...c.messages].reverse().find((m) => m.role === "assistant" && m.meta && /tokens\/s/.test(m.meta));
-      const m = last && last.meta.match(/([\d.]+) tokens\/s/);
-      return st && st.chat === c.id ? " · waiting for the first token" : m ? " · last answer " + m[1] + " tokens/s" : "";
+      const last = [...c.messages].reverse().find((m) => m.role === "assistant" && m.meta && /tokens\/s|tokens read/.test(m.meta));
+      const m = last && last.meta.match(/([\d.]+) tokens\/s/), r = last && last.meta.match(/([\d,]+) tokens read/);
+      if (st && st.chat === c.id) return " · waiting for the first token" + read(st.read);
+      return (m ? " · last answer " + m[1] + " tokens/s" : "") + (r ? " · " + r[1] + " tokens read" : "");
     }
     const now = performance.now(); st.hist.push([now, st.tok]);
     while (st.hist.length > 2 && now - st.hist[1][0] >= 3000) st.hist.shift();   // keep about the last 3 s
     const [t0, n0] = st.hist[0], dt = (now - t0) / 1000;
-    return dt >= 0.5 ? " · " + ((st.tok - n0) / dt).toFixed(1) + " tokens/s now" : "";
+    return (dt >= 0.5 ? " · " + ((st.tok - n0) / dt).toFixed(1) + " tokens/s now" : "") + read(st.read);
   }
   setInterval(() => {
     const el = $("[data-live-tps]"); if (!el || document.hidden) return;
@@ -1682,11 +1729,11 @@
         (CUT_OFF.some((w) => m.error.startsWith(w)) ? '<button class="btn small primary" data-model-check="' + esc((curChat() || {}).target || "split") + '">Find out why</button> ' : "") +
         (m.lost && last ? '<button class="btn small primary" data-ai="resume" title="Pick up the answer the dashboard may still be writing">Resume the answer</button> ' : "") +
         (m.cut && m.content && last ? '<button class="btn small primary" data-ai="continue" title="Ask the model to carry on from where it stopped">Continue</button> ' : "") + '<button class="btn small" data-ai="retry">' + (m.cut && m.content ? "Start the answer again" : "Try again") + "</button>"
-      : (m.content || m.thinking ? md((m.thinking ? "<think>" + m.thinking + "</think>" : "") + m.content, i, !!m.pending) + (m.pending ? connNote(m) : "") + (m.cutNote ? '<div class="faint small">(cut off here; continued below)</div>' : "") : m.pending ? waitHTML(m) : '<span class="typing"><i></i><i></i><i></i></span>');
+      : (m.content || m.thinking ? md((m.thinking ? "<think>" + m.thinking + "</think>" : "") + m.content, i, !!m.pending) + (m.pending ? connNote(m) : "") + (m.cutNote ? '<div class="faint small">(cut off here; continued below)</div>' : "") : m.pending ? waitHTML(m) : m.notes && m.notes.length ? "" : '<span class="typing"><i></i><i></i><i></i></span>');
     const meta = m.meta ? '<div class="meta">' + esc(m.meta) + "</div>" : "";
     const tools = !m.pending && !m.error && m.content ? '<div class="tools"><button data-ai="copy-msg" data-i="' + i + '">Copy</button>' +
       (canSpeak() ? '<button data-ai="read-msg" data-i="' + i + '">' + (TTS.msg === m ? "■ Stop reading" : "🔊 Read aloud") + "</button>" : "") + (last ? '<button data-ai="regen">Regenerate</button>' : "") + "</div>" : "";
-    return '<div class="msg assistant" data-i="' + i + '"><div class="avatar">AI</div><div class="bubble">' + toolsHTML(m) + '<div class="md">' + body + (m.pending && m.content ? '<span class="caret"></span>' : "") + "</div>" + meta + tools + "</div></div>";
+    return '<div class="msg assistant" data-i="' + i + '"><div class="avatar">AI</div><div class="bubble">' + toolsHTML(m) + '<div class="md">' + body + (m.pending && m.content ? '<span class="caret"></span>' : "") + "</div>" + notesHTML(m) + meta + tools + "</div></div>";
   };
   function renderThread() {
     const c = curChat(), el = $("#thread"); if (!c || !el) return;
@@ -1807,10 +1854,11 @@
         if (j === "[DONE]") { ended = true; continue; }
         if (j.error) { if (j.error.type === "incomplete") msg.cut = true; throw new Error(typeof j.error === "string" ? j.error : j.error.message || "The model reported an error."); }
         if (j.choices && j.choices[0] && j.choices[0].finish_reason) ended = true;
-        if (j.timings) timings = j.timings;
+        if (j.timings) { timings = j.timings; if (+timings.prompt_n > 0) liveReadTok(+timings.prompt_n); }
         if (j.prompt_progress && !msg.content) {   // llama.cpp: how much of the prompt it has read
           const pp = j.prompt_progress;
           msg.progress = { processed: +pp.processed || 0, total: +pp.total || 0, cache: +pp.cache || 0 };
+          liveReadTok(Math.max(0, msg.progress.processed - msg.progress.cache));
           if (A.cur === c.id) tickWait(msg);
         }
         const d = j.choices && j.choices[0] && j.choices[0].delta;
@@ -1834,7 +1882,7 @@
       msg.pending = false; msg.conn = null; delete msg.progress;
       if (!msg.error && !msg.content && !msg.thinking) msg.error = ctrl.signal.aborted ? "Stopped." : "The model sent an empty answer.";
       const secs = (performance.now() - (first || t0)) / 1000, tps = timings && timings.predicted_per_second ? timings.predicted_per_second : (chunks > 1 && secs > 0 ? (chunks - 1) / secs : 0);
-      if (!msg.error || msg.content) msg.meta = [tps ? tps.toFixed(1) + " tokens/s" : "", (timings && timings.predicted_n ? timings.predicted_n : chunks) + " tokens", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
+      if (!msg.error || msg.content) msg.meta = [tps ? tps.toFixed(1) + " tokens/s" : "", (timings && timings.predicted_n ? timings.predicted_n : chunks) + " tokens", timings && timings.prompt_n ? (+timings.prompt_n).toLocaleString() + " tokens read" : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
       if (msg.error === "Stopped." && msg.content) msg.error = "";
       A.stream = null;
       paintSend();

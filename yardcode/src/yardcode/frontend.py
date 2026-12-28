@@ -28,6 +28,9 @@ class Frontend:
     def progress(self, done, total, cached=0):
         """How far the model is through reading the prompt (llama.cpp only)."""
 
+    def tool_tokens(self, n=1):
+        """The model wrote n more tokens of a tool call (they count in the live tokens/s too)."""
+
     def end_turn(self, final_text):
         pass
 
@@ -63,6 +66,10 @@ class Frontend:
 
     def warn(self, text):
         pass
+
+    def stopped(self, reason, text):
+        """The agent ended the answer itself: reason is steps (the step limit) or loop (it kept repeating the same calls)."""
+        self.warn(text)
 
     def error(self, text):
         pass

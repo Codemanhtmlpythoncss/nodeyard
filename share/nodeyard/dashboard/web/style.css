@@ -696,6 +696,11 @@ html.embed .tbox { height: calc(100vh - 150px); }
 .toolcard > summary::-webkit-details-marker { display: none; } .toolcard .tres { margin-left: auto; color: var(--muted); }
 .toolcard .tdot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
 .toolcard.running .tdot { background: var(--warn); } .toolcard.ok .tdot { background: var(--good); } .toolcard.bad .tdot { background: var(--bad); }
+.toolcard .tcount { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); font: 600 11px/18px var(--mono); }
+.agent-note { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0 4px; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 10px; background: var(--panel2); color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.agent-note .icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--muted); }
+.agent-note.stop { border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: color-mix(in srgb, var(--warn) 8%, var(--panel2)); color: var(--text); }
+.agent-note.stop .icon { color: var(--warn); }
 .toolcard pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--line); max-height: 260px; overflow: auto; white-space: pre-wrap; font: 12px var(--mono); }
 .toolcard.todo { padding: 8px 10px; } .toolcard.todo .completed { color: var(--muted); text-decoration: line-through; } .toolcard.todo .in_progress { font-weight: 600; }
 .permcard { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--warn); border-radius: 10px; background: var(--panel2); }

@@ -530,6 +530,8 @@ class DemoProc:
             e(type="error", text="Can't reach the model API at 10.42.2.76:8080 (timed out).")
             e(type="done", text="")
             return
+        if "loop" in text.lower():
+            return self._loop_demo()
         if "web" in plugins_in(self.signature):
             e(type="text", delta="I'll look that up. ")
             e(type="text_end")
@@ -552,8 +554,34 @@ class DemoProc:
                 e(type="tool_result", id="t2", name="Python", ok=False, summary="Denied", text="Permission denied.", preview=[], diff=None, depth=0)
         e(type="text", delta="Here is the demo answer, built from what the tools found. With a real model this comes from your cluster.")
         e(type="text_end")
-        e(type="usage", prompt=900, completion=40, tok_s=11.4, seconds=3.1, context={"used": 940, "window": 8192, "pct": 11})
+        e(type="usage", prompt=900, completion=40, tok_s=11.4, seconds=3.1, context={"used": 940, "window": 8192, "pct": 11}, read=900, cached=0)
         e(type="done", text="demo")
+
+
+    def _loop_demo(self):
+        """What a model stuck in a loop looks like: the same two calls each step, answered from memory, then refused,
+        then the answer is stopped (yardcode's loopguard.py does this for a real model)."""
+        e = self.emit
+        e(type="text", delta="I'll work out the offset and update the task list.")
+        e(type="text_end")
+        e(type="todos", items=[{"content": "Read the file", "status": "completed", "activeForm": "Reading the file"},
+                               {"content": "Work out the offset", "status": "completed", "activeForm": "Working out the offset"}])
+        steps = [(("2708", True, "0b1010100101 << 2 = 2708  (hex 0xa94, binary 0b101010010100)"), ("2 of 2 done", True, "Todos updated (2 of 2 done).")),
+                 (("Same result as before", True, "(Same call as earlier in this answer, so it wasn't run again.)"), ("Unchanged", True, "The task list is unchanged.")),
+                 (("Repeated call, not run", False, "Not run: you have made this exact Calculator call 3 times already."), ("Repeated call, not run", False, "Not run: you have made this exact TodoWrite call 2 times already.")),
+                 (("Repeated call, not run", False, "Not run: you have made this exact Calculator call 4 times already."), ("Repeated call, not run", False, "Not run: you have made this exact TodoWrite call 3 times already."))]
+        for n, (calc, todo) in enumerate(steps):
+            e(type="gen", n=24)        # the tokens of the two tool calls being written
+            e(type="usage", prompt=900 + 60 * n, completion=24, tok_s=12.0, seconds=2.0, context={"used": 940 + 60 * n, "window": 8192, "pct": 12},
+              read=900 if n == 0 else 60, cached=0 if n == 0 else 840 + 60 * n)
+            for name, summary, (res, ok, out) in (("Calculator", "Calculator(0b1010100101 << 2)", calc), ("TodoWrite", "TodoWrite(2 items)", todo)):
+                cid = "loop%d%s" % (n, name[0])
+                e(type="tool_use", id=cid, name=name, summary=summary, input={}, depth=0)
+                time.sleep(0.05)
+                e(type="tool_result", id=cid, name=name, ok=ok, summary=res, text=out, preview=[], diff=None, depth=0)
+        e(type="warn", stop="loop", text="Stopped: the AI kept repeating the same steps (Calculator \u00d74, TodoWrite \u00d74) and wasn't getting anywhere. "
+                                         "Try asking in other words, or say \"continue\" to let it try again.")
+        e(type="done", text="")
 
 
 def plugins_in(signature):

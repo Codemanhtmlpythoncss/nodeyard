@@ -42,6 +42,7 @@ class JsonFrontend(Frontend):
         self.waiters = {}
         self.lock = threading.Lock()
         self.agent = None
+        self._gen, self._gen_t = 0, 0.0      # tool-call tokens not sent yet, and when they last were
 
     def _wait(self, kind, payload):
         rid = uuid.uuid4().hex[:10]
@@ -107,7 +108,20 @@ class JsonFrontend(Frontend):
     def progress(self, done, total, cached=0):
         self.emit({"type": "progress", "done": done, "total": total, "cached": cached})
 
+    def tool_tokens(self, n=1):
+        # A token at a time would be one event per token: send them a few times a second instead.
+        self._gen += n
+        if time.monotonic() - self._gen_t >= 0.25:
+            self._flush_gen()
+
+    def _flush_gen(self):
+        if self._gen:
+            self.emit({"type": "gen", "n": self._gen})
+            self._gen = 0
+        self._gen_t = time.monotonic()
+
     def tool_use(self, call_id, name, summary, args, depth=0):
+        self._flush_gen()
         shown = {k: (v if not isinstance(v, str) or len(v) <= 2000 else v[:2000] + "…") for k, v in args.items() if not k.startswith("_")}
         self.emit({"type": "tool_use", "id": call_id, "name": name, "summary": summary, "input": shown, "depth": depth})
 
@@ -152,14 +166,18 @@ class JsonFrontend(Frontend):
         return (r or {}).get("decision", "no")
 
     def usage(self, comp, session, context):
+        self._flush_gen()
         self.emit({"type": "usage", "prompt": comp.prompt_tokens, "completion": comp.completion_tokens, "tok_s": round(comp.tokens_per_second, 1),
-                   "seconds": round(comp.seconds, 1), "context": context})
+                   "seconds": round(comp.seconds, 1), "context": context, "read": comp.read_tokens, "cached": comp.cached_tokens})
 
     def info(self, text):
         self.emit({"type": "info", "text": text})
 
     def warn(self, text):
         self.emit({"type": "warn", "text": text})
+
+    def stopped(self, reason, text):
+        self.emit({"type": "warn", "text": text, "stop": reason})   # (a warn, so older pages still show it)
 
     def error(self, text):
         self.emit({"type": "error", "text": text})
