@@ -636,6 +636,22 @@ def build_command(action, p, nodes, key_path):
             raise AIError("The KV cache must be f16, q8_0 or q4_0.")
         if kv != "f16":
             argv += ["--kv-cache", kv]
+        # Advanced level only: the micro-batch size and where a mixture-of-experts model keeps its expert weights.
+        # Left out (or blank), ai_split.sh uses its own defaults.
+        ub = p.get("ubatch")
+        if ub not in (None, ""):
+            try:
+                ub = int(ub)
+            except (TypeError, ValueError):
+                raise AIError("The batch size must be a whole number.")
+            if not 16 <= ub <= 2048:
+                raise AIError("The batch size must be between 16 and 2048.")
+            argv += ["--ubatch", str(ub)]
+        moe = str(p.get("moe_cpu") or "").strip().lower()
+        if moe and moe != "off":
+            if moe != "all" and not re.fullmatch(r"[0-9]{1,3}", moe):
+                raise AIError("MoE offload must be \"all\" or a number of layers.")
+            argv += ["--moe-cpu", moe]
         chosen = p.get("nodes") or []
         if chosen:
             if not isinstance(chosen, list) or len(chosen) > 30 or not all(isinstance(n, str) and NODE_RE.match(n) and n in nodes for n in chosen):

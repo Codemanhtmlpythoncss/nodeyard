@@ -8,7 +8,8 @@
 
   const shell = document.querySelector(".shell"), side = $("#devs"), btn = $("#devsbtn");
   if (!shell || !side || !btn) return;
-  let open = U.store.get("devices", "1") === "1";
+  // open by default on wide screens; below 1280px it floats over the page, so it starts closed there
+  let open = U.store.get("devices", window.matchMedia("(max-width: 1279px)").matches ? "0" : "1") === "1";
   const TEMP = 4, LOAD = 6;      // positions in a history sample's per-node list
   const expanded = new Set();
   const reach = { busy: false, at: 0, by: {} };   // name -> reachability state, from a Recheck

@@ -558,7 +558,9 @@
         ok.onclick = cancel.onclick = null; resolve(v ? vals : null);
       };
       ok.onclick = () => done(true); cancel.onclick = () => done(false);
-      const first = $("[data-v]", m); if (first) first.focus();
+      // focus the first field you can see (some are folded away at the Beginner level), else the main button
+      const first = $$("[data-v]", m).find((el) => el.offsetParent !== null);
+      (first || ok).focus();
     });
   }
 
@@ -1712,16 +1714,17 @@
     if (!p.classList.toggle("hide")) {
       setHTML(p, html`<label>System prompt<textarea id="cs-system" rows="2" placeholder="e.g. You are a concise assistant.">${c.system}</textarea></label>
         <div class="row" style="gap:18px;flex-wrap:wrap"><label>Creativity <b id="cs-t-v">${c.temperature}</b><input type="range" id="cs-temp" min="0" max="2" step="0.1" value="${c.temperature}"></label>
-        <label>Max reply length (tokens)<span class="row" style="gap:10px"><input class="input" id="cs-max" type="number" min="16" max="65536" step="16" value="${c.max_tokens || 1024}" style="width:110px" ${c.max_tokens ? "" : raw("disabled")}>
+        <label class="xp-expert">Max reply length (tokens)<span class="row" style="gap:10px"><input class="input" id="cs-max" type="number" min="16" max="65536" step="16" value="${c.max_tokens || 1024}" style="width:110px" ${c.max_tokens ? "" : raw("disabled")}>
           <span class="check"><input type="checkbox" id="cs-nolimit" ${c.max_tokens ? "" : raw("checked")}> <span>No limit</span></span></span></label></div>
-        <div class="row" style="gap:18px;align-items:flex-end"><label>Context compression<select class="select" id="cs-compress"><option value="auto" ${c.compress !== "off" ? raw("selected") : ""}>Automatic (when it gets full)</option><option value="off" ${c.compress === "off" ? raw("selected") : ""}>Off</option></select></label>
+        <div class="xp-help xp-beginner"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><p>Lower creativity gives steadier, more factual answers; higher gives more varied ones. Long chats are shortened for the model automatically.</p></div>
+        <div class="row xp-expert" style="gap:18px;align-items:flex-end"><label>Context compression<select class="select" id="cs-compress"><option value="auto" ${c.compress !== "off" ? raw("selected") : ""}>Automatic (when it gets full)</option><option value="off" ${c.compress === "off" ? raw("selected") : ""}>Off</option></select></label>
           <button class="btn small" data-ai="compress-now" type="button" title="Summarise the earlier messages now to free up the model's memory">Compress now</button></div>
-        <p class="muted small" style="margin:4px 0 0">Near the model's context length, older messages are replaced by a short summary the model writes, so the chat can go on.</p>
+        <p class="muted small xp-expert" style="margin:4px 0 0">Near the model's context length, older messages are replaced by a short summary the model writes, so the chat can go on.</p>
         <label class="check"><input type="checkbox" id="cs-web" ${c.web ? raw("checked") : ""}> <span><b>Web search</b>: look each question up on the internet and give the model what it finds (with sources)</span></label>
         <div class="plugins"><b>AI skills</b> <label class="check"><input type="checkbox" id="cs-auto-skills" ${c.skills_auto !== false ? raw("checked") : ""}> <span><b>Choose automatically</b>: the AI can use any available skill when it helps. File changes and code still ask before running.</span></label>
-          <span class="muted small">Automatic mode sends the available skill list with each message and can add a little delay. Turn it off to select individual skills.</span>
+          <span class="muted small xp-expert">Automatic mode sends the available skill list with each message and can add a little delay. Turn it off to select individual skills.</span>
           <div id="plugin-list">${pluginList(c)}</div></div>
-        <label class="check"><input type="checkbox" id="cs-autofix" ${c.autofix ? raw("checked") : ""}> <span><b>Run and fix code automatically</b>: runs the code the AI writes on your computer and sends errors back so it fixes them, up to 3 tries. Off by default and resets off each time you reload — code only runs when you turn this on or press ▶ Run.</span></label>
+        <label class="check xp-expert"><input type="checkbox" id="cs-autofix" ${c.autofix ? raw("checked") : ""}> <span><b>Run and fix code automatically</b>: runs the code the AI writes on your computer and sends errors back so it fixes them, up to 3 tries. Off by default and resets off each time you reload — code only runs when you turn this on or press ▶ Run.</span></label>
         ${canSpeak() ? html`<div class="plugins"><b>Read aloud</b> <label class="check"><input type="checkbox" id="cs-voice-auto" ${VOICE.auto ? raw("checked") : ""}> <span><b>Read answers aloud</b> as they're written, sentence by sentence (this browser, every chat). Uses your computer's own voices; nothing is sent anywhere.</span></label>
           <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end"><label>Voice<select class="select" id="cs-voice">${raw(voiceOptions())}</select></label>
           <label>Speed<select class="select" id="cs-rate">${raw([0.8, 1, 1.15, 1.3, 1.5, 1.75, 2].map((r) => '<option value="' + r + '"' + (+VOICE.rate === r ? " selected" : "") + ">" + r + "×</option>").join(""))}</select></label>
@@ -2104,6 +2107,8 @@
       ${old ? html`<div class="note"><b>First, ${sp.alias || old} is unloaded:</b> its servers stop and every machine gets its memory back. Its file stays on disk, so switching back is quick.
         <label class="check" style="margin-top:8px"><input type="checkbox" data-v="purge"> <span>Also delete its file and weight caches from every machine${oldBytes ? html` (frees ${fmt.bytes(oldBytes, 1)} and more)` : ""}</span></label></div>` : ""}
       ${sp && !old ? html`<p style="color:var(--warn)">This restarts the running model with these settings.</p>` : ""}
+      <div class="xp-sum xp-beginner">It uses the recommended context length and memory setting, on the fastest machines. To choose these yourself, set the experience level to Knowledgeable in Settings.</div>
+      <div class="xp-expert">
       <label class="field-l">Name for the API<input class="input" data-v="alias" value="${alias}" spellcheck="false"></label>
       ${NY.ctxSlider.field({ ctx: (sp && sp.model === file && +sp.ctx) || chatDefaults().context_length, max: !(sp && sp.model === file) && chatDefaults().context_max })}
       <label class="field-l">Conversation memory (KV cache)<select class="select" data-v="kv">
@@ -2115,6 +2120,11 @@
         <label class="check" style="margin-top:8px"><input type="checkbox" data-v="auto" checked> <span><b>Pick the fastest machines automatically</b> (fewer, faster machines usually win: every extra one adds a network hop per word)</span></label>
         <div class="checklist">${nodes.map((n) => html`<label class="check"><input type="checkbox" data-v="n-${n.name}" checked> <span>${n.name}</span> <span class="faint small">${fmt.bytes(n.mem_total, 0)}</span>${holders.includes(n.name) ? html` ${chip("has the file", "good")}` : ""}</label>`)}</div>
         <div class="faint small" style="margin-top:6px">The ticks only count when automatic is off.</div></div>
+      </div>
+      <div class="xp-advanced"><div class="xp-fields">
+        <label class="field-l">Batch size (ubatch)<input class="input" type="number" inputmode="numeric" min="16" max="2048" step="16" data-v="ubatch" placeholder="512"><span class="faint small">16 to 2048. Smaller leaves room for a longer context; larger reads long prompts faster.</span></label>
+        <label class="field-l">MoE experts on the CPU<input class="input" data-v="moecpu" placeholder="Off" spellcheck="false" autocomplete="off"><span class="faint small"><span class="mono">all</span>, or a number of layers. Mixture-of-experts models only; helps on a small GPU.</span></label>
+      </div></div>
       <p class="muted small">${localNode || localFile ? "The saved model file is reused: no download. If none of the machines you tick has it, it's copied over your network to one of them first (that takes a while for a big file). You can close the progress window and watch on the Models tab." : "The file (" + fmt.bytes(size, 1) + ") goes to the machine with the most free disk, then each machine loads its share. Use “Check speed” in the file list to see the plan and its estimated speed first. You can close the progress window and watch on the Models tab."}</p>`,
     old ? "Switch" : "Run it");
     NY.ctxSlider.attach($("#confirmbody"), { file, repo, local: !!(localNode || localFile), closed: pending });
@@ -2125,6 +2135,12 @@
     // Deleting the old model's file is opt-in: a switch must never cost you a download you didn't ask to lose.
     const action = sp ? "switch" : "deploy";
     const params = Object.assign(localNode || localFile ? { local: true } : { repo }, { file, ctx: NY.ctxSlider.chosen(vals), alias: vals.alias, nodes: chosen, keep_old: !vals.purge, kv_cache: vals.kv || "f16" });
+    // the Advanced-only knobs go along only when filled in (otherwise ai_split.sh's defaults stand)
+    if (NY.xp && NY.xp.is("advanced")) {
+      const ub = String(vals.ubatch || "").trim(), moe = String(vals.moecpu || "").trim().toLowerCase();
+      if (ub) { const n = +ub; if (!Number.isInteger(n) || n < 16 || n > 2048) { toast("Batch size: use a whole number from 16 to 2048."); return; } params.ubatch = n; }
+      if (moe && moe !== "off") { if (moe !== "all" && !/^\d{1,3}$/.test(moe)) { toast("MoE experts: use “all” or a number of layers."); return; } params.moe_cpu = moe; }
+    }
     const r = await postRun(action, params);
     if (!r) return;
     if (!r.ok) { toast(r.error || "Couldn't start that."); return; }

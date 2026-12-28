@@ -76,7 +76,11 @@
     const [settingsResult, apiKeysResult] = await Promise.allSettled([getJSON("/api/settings"), getJSON("/api/apikeys")]);
     if (seq === loadSeq && settingsResult.status === "fulfilled") {
       const r = settingsResult.value;
-      if (r.ok) { T.settings = r; store.set("ai.chatDefaults", JSON.stringify(r.chat_defaults || {})); NY.publicAccess = r.public || null; applyBackground(r.background); }
+      if (r.ok) {
+        T.settings = r; store.set("ai.chatDefaults", JSON.stringify(r.chat_defaults || {})); NY.publicAccess = r.public || null; applyBackground(r.background);
+        // the experience level is saved on the server: follow it, unless a change made here is still on its way
+        if (r.experience && !T.xpSaving && NY.xp) NY.xp.set(r.experience);
+      }
     }
     if (seq === loadSeq) {
       const r = apiKeysResult.status === "fulfilled" ? apiKeysResult.value : null;
@@ -125,6 +129,22 @@
   };
 
   // ------------------------------------------------------------------ settings
+  const XP_LEVELS = [
+    ["beginner", "Beginner", "Fewer choices, with short help. Anything folded away uses the recommended value.",
+      ["Starting a model picks its size and machines for you", "Training uses the recommended settings", "Processes, Workloads, Cleanup, Logs, Tuning, Terminal and PwnForge leave the sidebar (search still finds them)"]],
+    ["knowledgeable", "Knowledgeable", "The standard dashboard: every main control, with sensible defaults.",
+      ["Context length, cache type and machines when you start a model", "Training settings, presets and the log", "Every page in the sidebar"]],
+    ["advanced", "Advanced", "Everything, including the tuning knobs and raw values.",
+      ["Batch size and MoE offload when you start a model", "Learning rate, LoRA rank and more for fine-tuning", "Training log and formulas open, raw settings on this page"]],
+  ];
+  const xpCard = (cur) => card("Experience level", html`<p class="muted small" style="margin-top:0">How much of the dashboard to show. Saved on this server, so every browser gets the same level. Change it any time.</p>
+    <fieldset class="xp-levels"><legend>Experience level</legend>${XP_LEVELS.map(([id, label, desc, items]) => html`<label class="xp-opt">
+      <span class="xp-name"><input type="radio" name="xp-level" value="${id}" ${cur === id ? raw("checked") : ""}>${label}${id === "knowledgeable" ? html`<span class="xp-tag">Default</span>` : ""}</span>
+      <p>${desc}</p><ul>${items.map((t) => html`<li>${t}</li>`)}</ul></label>`)}</fieldset>`);
+  // advanced: the settings as the server sent them (no secrets: those are only ever yes/no here)
+  const rawCard = (s) => card("Raw settings", html`<p class="muted small" style="margin-top:0">What <span class="mono">/api/settings</span> returned, for scripts and bug reports.</p>
+    <pre class="logbox" style="max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">${JSON.stringify(s, null, 2)}</pre>
+    <button class="btn small" data-copy="${JSON.stringify(s, null, 2)}">Copy</button>`, null, "xp-advanced");
   const field = (label, inner, hint) => html`<label class="field-l">${label}${inner}${hint ? html`<span class="faint small" style="display:block;margin-top:4px">${hint}</span>` : ""}</label>`;
   function renderSettings() {
     const el = $("#set-body"); if (!el) return;
@@ -136,7 +156,8 @@
     const d = s.chat_defaults || {};
     const gateNets = s.gate ? (Array.isArray(s.gate.trusted) ? s.gate.trusted.join("\n") : "") : "127.0.0.0/8\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n::1/128\nfc00::/7\nfd7a:115c:a1e0::/48";
     NY.freshHTML(el, html`${s.demo ? html`<div class="banner">Demo: changes here aren't saved anywhere.</div>` : ""}
-      <div class="setsub" id="set-subtabs"><button class="subtab" data-st="tab-main">Main</button><button class="subtab" data-st="tab-access">Accessibility</button></div>
+      <div class="setsub" id="set-subtabs" role="tablist" aria-label="Settings sections"><button class="subtab" role="tab" data-st="tab-main">Main</button><button class="subtab" role="tab" data-st="tab-access">Appearance and system</button></div>
+      ${xpCard(NY.xp ? NY.xp.mode() : "knowledgeable")}
       ${themeCard(theme)}
       ${card("Window appearance", html`<p class="muted small" style="margin-top:0">Saved in this browser and applied across the Nodeyard dashboard, Music and AI Galaxy.</p>
         ${field(html`Window transparency <b id="st-window-alpha-v">${appearance.transparency}%</b>`, html`<input type="range" id="st-window-alpha" min="0" max="85" step="5" value="${appearance.transparency}" class="range">`, "Choose the transparency level, then turn on the switch to apply it to every window.")}
@@ -146,12 +167,13 @@
         <span id="st-update-msg" class="small faint" style="margin-left:10px"></span>`)}
       ${card("AI chat defaults", html`
         <p class="muted small" style="margin-top:0">Saved on this server. New chats inherit these choices; each chat keeps its own settings after that.</p>
+        <div class="xp-help xp-beginner"><svg class="icon"><use href="#i-help"/></svg><p>Creativity sets how adventurous the answers are: lower is more factual, higher is more varied. Reply length, context and compression use the recommended values.</p></div>
         ${field("System prompt", html`<textarea class="input" id="st-chat-system" rows="3" maxlength="12000" placeholder="e.g. You are a concise assistant.">${d.system || ""}</textarea>`)}
         <div class="row wrap" style="gap:18px;align-items:flex-end">
           ${field(html`Creativity <b id="st-chat-temp-v">${d.temperature == null ? 0.7 : d.temperature}</b>`, html`<input type="range" id="st-chat-temp" min="0" max="2" step="0.1" value="${d.temperature == null ? 0.7 : d.temperature}" class="range">`)}
-          ${field("Default reply length (tokens)", html`<span class="row" style="gap:10px"><input class="input" id="st-chat-max" type="number" min="16" max="65536" step="16" value="${d.max_tokens || 1024}" style="width:130px" ${d.max_tokens === 0 ? raw("disabled") : ""}>
-            <span class="check"><input type="checkbox" id="st-chat-nolimit" ${d.max_tokens === 0 ? raw("checked") : ""}> <span>No limit</span></span></span>`)}</div>
-        <div class="row wrap" style="gap:18px;align-items:flex-end">
+          <span class="xp-expert">${field("Default reply length (tokens)", html`<span class="row" style="gap:10px"><input class="input" id="st-chat-max" type="number" min="16" max="65536" step="16" value="${d.max_tokens || 1024}" style="width:130px" ${d.max_tokens === 0 ? raw("disabled") : ""}>
+            <span class="check"><input type="checkbox" id="st-chat-nolimit" ${d.max_tokens === 0 ? raw("checked") : ""}> <span>No limit</span></span></span>`)}</span></div>
+        <div class="row wrap xp-expert" style="gap:18px;align-items:flex-end">
           <div>${field("Default model context length", html`<input class="input" id="st-chat-ctx" type="number" min="512" max="131072" step="512" value="${d.context_length || 8192}" style="width:150px" ${d.context_max ? raw("disabled") : ""}>`, "Used when you start a downloaded model. A running model keeps its current context until it is started again.")}
             <label class="check" style="margin-top:6px"><input type="checkbox" id="st-chat-ctxmax" data-st="ctxmax" ${d.context_max ? raw("checked") : ""}> <span>Max context — use the largest that fits free RAM, spread across the machines (ignores the number)</span></label></div>
           ${field("Context compression", html`<select class="select" id="st-chat-compress"><option value="auto" ${d.compress !== "off" ? raw("selected") : ""}>Automatic</option><option value="off" ${d.compress === "off" ? raw("selected") : ""}>Off</option></select>`)}
@@ -159,7 +181,7 @@
         <div class="row wrap" style="gap:14px;margin:8px 0">
           <label class="check"><input type="checkbox" id="st-chat-web" ${d.web ? raw("checked") : ""}> <span>Search the web first</span></label>
           <label class="check"><input type="checkbox" id="st-chat-skills" ${d.skills_auto !== false ? raw("checked") : ""}> <span>Choose AI skills automatically</span></label>
-          <label class="check"><input type="checkbox" id="st-chat-autofix" ${d.autofix ? raw("checked") : ""}> <span>Run and fix code automatically</span></label>
+          <label class="check xp-expert"><input type="checkbox" id="st-chat-autofix" ${d.autofix ? raw("checked") : ""}> <span>Run and fix code automatically</span></label>
         </div>
         <button class="btn primary" data-st="chat-defaults">Save defaults</button>`)}
       <div class="grid g-2 mt">
@@ -213,7 +235,7 @@
         <button class="btn danger" data-st="k8s-restart">Restart Kubernetes…</button>
         <p class="muted small">For a complete machine restart, workers are drained and rebooted one at a time, then the control server. This interrupts workloads and takes the whole cluster offline briefly.</p>
         <button class="btn danger" data-st="k8s-reboot">Reboot every machine…</button>
-        <p class="faint small">Takes a few minutes. Only works from your own network or Tailscale.</p>`)}
+        <p class="faint small">Takes a few minutes. Only works from your own network or Tailscale.</p>`, null, "xp-expert")}
       ${card("Hugging Face", html`
         <p class="muted small" style="margin-top:0">Only needed for models you have to accept terms for. ${s.hf_token ? chip("token set", "good") : chip("no token")}</p>
         ${field("Access token", html`<input class="input mono" id="st-hf" placeholder="hf_…" spellcheck="false" autocomplete="off">`, raw('Make one at <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener noreferrer">huggingface.co/settings/tokens</a> (read access is enough).'))}
@@ -223,25 +245,28 @@
         <div class="row wrap" style="gap:12px"><div class="grow">${field("Port", html`<input class="input" type="number" id="st-port" min="1024" max="65535" value="${s.port}">`)}</div>
           <div class="grow">${field("Refresh every (seconds)", html`<input class="input" type="number" id="st-int" min="1" max="300" value="${Math.round(s.interval)}">`)}</div></div>
         <button class="btn primary" data-st="svc-apply">Apply and restart</button>
-        <p class="faint small">The dashboard restarts (a few seconds) and the page reconnects by itself. Careful: “local” means only the server itself can open it.</p>`)}
+        <p class="faint small">The dashboard restarts (a few seconds) and the page reconnects by itself. Careful: “local” means only the server itself can open it.</p>`, null, "xp-expert")}
       ${card("Model gate", html`
         <p class="muted small" style="margin-top:0">${s.gate ? html`${chip("on", "good")} Requests from these networks need no API key; everywhere else still does.` : html`${chip("off")} The server API key is needed from everywhere.`}</p>
         ${field("No key needed from (one network per line)", html`<textarea class="input mono" id="st-gate" rows="6" spellcheck="false">${gateNets}</textarea>`)}
         <div class="row wrap" style="gap:8px"><button class="btn primary" data-st="gate-apply" ${s.split ? "" : raw("disabled")}>${s.gate ? "Update the gate" : "Turn the gate on"}</button>${s.gate ? html`<button class="btn danger" data-st="gate-remove">Turn it off</button>` : ""}</div>
-        ${s.split ? "" : html`<p class="faint small">Run a split model first.</p>`}`)}
+        ${s.split ? "" : html`<p class="faint small">Run a split model first.</p>`}`, null, "xp-expert")}
       ${card("Secure address (https)", httpsCard(s.https))}
       ${card("Public access", publicCard(s.public))}
       ${card("Node agents", html`
         <p class="muted small" style="margin-top:0">${s.agents ? chip("installed", "good") : chip("not installed")} A small read-only helper on every node: processes, CPU clocks, temperatures and memory detail.</p>
-        <div class="row wrap" style="gap:8px">${s.agents ? html`<button class="btn" data-st="agent-install">Reinstall</button><button class="btn danger" data-st="agent-remove">Remove</button>` : html`<button class="btn primary" data-st="agent-install">Install</button>`}</div>`)}
+        <div class="row wrap" style="gap:8px">${s.agents ? html`<button class="btn" data-st="agent-install">Reinstall</button><button class="btn danger" data-st="agent-remove">Remove</button>` : html`<button class="btn primary" data-st="agent-install">Install</button>`}</div>`, null, "xp-expert")}
       ${card("Disk limits", html`
         <p class="muted small" style="margin-top:0">How full nodeyard may let a node's disk get with models, weight caches and Ollama. Empty = no limit.</p>
-        ${(Array.isArray(s.nodes) ? s.nodes : []).map((n) => html`<div class="row" style="gap:8px;margin:6px 0"><span class="grow">${n.name}</span><input class="input" style="width:90px" type="number" min="1" placeholder="none" data-limit="${n.name}" value="${n.disk_limit || ""}"><span class="muted small">GiB</span><button class="btn small" data-st="limit-set" data-node="${n.name}">Set</button></div>`)}`)}
+        ${(Array.isArray(s.nodes) ? s.nodes : []).map((n) => html`<div class="row" style="gap:8px;margin:6px 0"><span class="grow">${n.name}</span><input class="input" style="width:90px" type="number" min="1" placeholder="none" data-limit="${n.name}" value="${n.disk_limit || ""}"><span class="muted small">GiB</span><button class="btn small" data-st="limit-set" data-node="${n.name}">Set</button></div>`)}`, null, "xp-expert")}
       ${card("Cluster name", html`
         ${field("Name", html`<input class="input" id="st-name" value="${s.cluster_name}" placeholder="homelab" spellcheck="false">`, "Lowercase letters, digits and dashes. Shown in the sidebar after the dashboard restarts.")}
         <button class="btn" data-st="name-set">Save</button>`)}
+      ${rawCard(s)}
       </div>`);
     applySettingsTab();
+    // keep keyboard focus on the level just picked (the page redraws for the new level)
+    if (Date.now() - (T.xpFocus || 0) < 3000) { const r = el.querySelector('input[name="xp-level"]:checked'); if (r) r.focus(); }
   }
   // Split the settings into Main (what most people need regularly) and Accessibility (appearance +
   // advanced/less-used options). Cards are tagged by their title, so no card content is duplicated.
@@ -312,8 +337,8 @@
     if (at < 0) keys.push(entry); else keys[at] = entry;
     T.apikeys.keys = keys;
   }
-  const SETTINGS_MAIN = new Set(["Update", "AI chat defaults", "Sign-in", "One shared API key", "API keys", "Kubernetes", "Public access"]);
-  const SETTINGS_ACCESS = new Set(["Themes", "Window appearance", "Background", "Hugging Face", "Dashboard service", "Model gate", "Secure address (https)", "Node agents", "Disk limits", "Cluster name"]);
+  const SETTINGS_MAIN = new Set(["Experience level", "Update", "AI chat defaults", "Sign-in", "One shared API key", "API keys", "Kubernetes", "Public access"]);
+  const SETTINGS_ACCESS = new Set(["Themes", "Window appearance", "Background", "Hugging Face", "Dashboard service", "Model gate", "Secure address (https)", "Node agents", "Disk limits", "Cluster name", "Raw settings"]);
   function settingsGroupOf(title) {
     if (SETTINGS_MAIN.has(title)) return "main";
     if (SETTINGS_ACCESS.has(title)) return "accessibility";
@@ -330,7 +355,7 @@
       if (g) c.style.display = g === tab ? "" : "none";
     });
     const bar = $("#set-subtabs");
-    if (bar) bar.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("on", (b.dataset.st === "tab-access") === (tab === "accessibility")));
+    if (bar) bar.querySelectorAll(".subtab").forEach((b) => { const on = (b.dataset.st === "tab-access") === (tab === "accessibility"); b.classList.toggle("on", on); b.setAttribute("aria-selected", on ? "true" : "false"); });
   }
   function httpsCard(h) {
     h = h || {};
@@ -375,6 +400,17 @@
   }
   const readFile = (file) => new Promise((resolve, reject) => { const fr = new FileReader(); fr.onload = () => resolve(fr.result); fr.onerror = reject; fr.readAsDataURL(file); });
 
+  // Experience level: apply it here at once (the page redraws), then save it on the server.
+  document.addEventListener("change", async (e) => {
+    const t = e.target; if (!t || t.name !== "xp-level" || !NY.xp) return;
+    const mode = t.value, label = (XP_LEVELS.find((x) => x[0] === mode) || [mode, mode])[1];
+    T.xpFocus = Date.now(); T.xpSaving = (T.xpSaving || 0) + 1;
+    NY.xp.set(mode);
+    try {
+      const r = await post("/api/settings/experience", { mode });
+      if (r.ok) { if (T.settings) T.settings.experience = r.experience; toast("Experience level: " + label + "."); }
+    } finally { T.xpSaving -= 1; }
+  });
   document.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target && e.target.id === "st-api-pw") { e.preventDefault(); const b = $("[data-st='api-unlock']"); if (b) b.click(); } });
   document.addEventListener("click", async (e) => {
     const el = e.target.closest("[data-st]"); if (!el) return;

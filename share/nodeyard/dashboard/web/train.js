@@ -1180,7 +1180,7 @@
   }
   function settingsFileCard() {
     const c = TR.fileCheck;
-    return html`<section class="card tr-span2" id="tr-json"><h2 class="tr-h">Settings file (JSON)</h2>
+    return html`<section class="card tr-span2 xp-expert" id="tr-json"><h2 class="tr-h">Settings file (JSON)</h2>
       <p class="faint small">Every setting on this page as JSON: save it, or load one by pasting it below or choosing a <code>.json</code> file. To have an AI write one: <b>Copy for an AI</b>, paste that into any AI chat, say what you want (“continue best-yet on the GPU only”), then paste its whole reply here.</p>
       <div class="row wrap" style="gap:8px">
         <button class="btn small" data-tr-act="settings-download">Download settings</button>
@@ -1295,7 +1295,9 @@
   }
 
   // ---------- LoRA chat fine-tune: one machine downloads its own base model and datasets ----------
-  const FT = { ov: null, loading: false, starting: false, base: "auto", max: 50000, epochs: 1, name: "", sel: null };
+  const FT = { ov: null, loading: false, starting: false, base: "auto", max: 50000, epochs: 1, name: "", sel: null,
+    context: "", learning_rate: "", dpo_learning_rate: "", lora_r: "", grad_accum: "" };   // the last five: Advanced level only
+  const xpIs = (m) => !!(NY.xp && NY.xp.is(m));
   async function loadFt() {
     if (FT.loading) return; FT.loading = true;
     try {
@@ -1330,10 +1332,17 @@
         <label class="small">Base model<select class="input" data-ft="base">
           <option value="auto" ${FT.base === "auto" ? "selected" : ""}>${p.base ? "Recommended: " + baseOf(p.base).name : "Recommended"}</option>
           ${o.bases.map((b) => html`<option value="${b.id}" ${FT.base === b.id ? "selected" : ""} ${fits.includes(b.id) ? "" : "disabled"}>${b.name}: ${gbs(b.need_gb)} download, ${b.vram_gb} GB VRAM${fits.includes(b.id) ? "" : " (too large)"}</option>`)}</select></label>
-        <label class="small">Training examples<input class="input" type="number" min="1000" max="2000000" step="1000" data-ft="max" value="${FT.max}"></label>
-        <label class="small">Epochs<input class="input" type="number" min="0.1" max="3" step="0.1" data-ft="epochs" value="${FT.epochs}"></label>
-        <label class="small">Model name<input class="input" data-ft="name" placeholder="chat-date-time" value="${FT.name}" maxlength="60" spellcheck="false"></label></div>
-      <p class="faint small tr-ftnote">Examples are split evenly across the selected conversation sets. Preference tuning uses a quarter as many pairs. 50,000 examples take a few hours on one consumer GPU.</p>
+        <label class="small xp-expert">Training examples<input class="input" type="number" min="1000" max="2000000" step="1000" data-ft="max" value="${FT.max}"></label>
+        <label class="small xp-expert">Epochs<input class="input" type="number" min="0.1" max="3" step="0.1" data-ft="epochs" value="${FT.epochs}"></label>
+        <label class="small">Model name<input class="input" data-ft="name" placeholder="chat-date-time" value="${FT.name}" maxlength="60" spellcheck="false"></label>
+        <label class="small xp-advanced">Context length<input class="input" type="number" min="256" max="32768" step="256" data-ft="context" placeholder="2048" value="${FT.context}"></label>
+        <label class="small xp-advanced">Learning rate<input class="input" data-ft="learning_rate" placeholder="2e-4" value="${FT.learning_rate}" inputmode="decimal" spellcheck="false"></label>
+        <label class="small xp-advanced">Preference learning rate<input class="input" data-ft="dpo_learning_rate" placeholder="5e-6" value="${FT.dpo_learning_rate}" inputmode="decimal" spellcheck="false"></label>
+        <label class="small xp-advanced">LoRA rank<input class="input" type="number" min="1" max="256" data-ft="lora_r" placeholder="16" value="${FT.lora_r}"></label>
+        <label class="small xp-advanced">Accumulated batches<input class="input" type="number" min="1" max="256" data-ft="grad_accum" placeholder="16" value="${FT.grad_accum}"></label></div>
+      <p class="xp-sum xp-beginner small">It trains on 50,000 examples for one pass, a few hours on one consumer GPU. Pick the conversation sets below, then press Start fine-tune.</p>
+      <p class="faint small tr-ftnote xp-advanced">Blank fields use the defaults shown. A higher LoRA rank learns more but needs more memory; a longer context fits longer conversations.</p>
+      <p class="faint small tr-ftnote xp-expert">Examples are split evenly across the selected conversation sets. Preference tuning uses a quarter as many pairs. 50,000 examples take a few hours on one consumer GPU.</p>
       ${stage("sft", "Stage 1: Supervised fine-tuning", "Example conversations that teach the model to follow instructions and hold a conversation.")}
       ${stage("dpo", "Stage 2: Preference tuning (DPO)", "Optional. Pairs of better and worse answers to the same prompt, used to refine response quality.")}
       <div class="tr-ftgo">
@@ -1528,7 +1537,7 @@ Assistant: game tonight?</pre></div>
       ${settingsFileCard()}
       ${machinesCard()}
       <section class="card"><h2 class="tr-h">Recommended for ${ov.plan.share.length > 1 ? "these machines" : ov.plan.lead || "this hardware"}</h2>
-        ${TR.edited ? html`<p class="tr-adv small" style="margin-top:0">Start uses <b>your settings</b> in the Settings card${TR.resume ? "" : html`: a <b>${n0(N)}</b>-weight model`}, about <b>${dur(fl * s.steps / r.speed)}</b>. This card is only a suggestion; <i>Use these settings</i> at its foot switches to it.</p>` : ""}
+        ${TR.edited ? html`<p class="tr-adv small xp-expert" style="margin-top:0">Start uses <b>your settings</b> in the Settings card${TR.resume ? "" : html`: a <b>${n0(N)}</b>-weight model`}, about <b>${dur(fl * s.steps / r.speed)}</b>. This card is only a suggestion; <i>Use these settings</i> at its foot switches to it.</p>` : ""}
         <label class="tr-field"><span>How long can it train?</span>
           <div class="row" style="gap:6px;align-items:center">
             <select class="select" data-tr-act="hours">${raw('<option value="auto"' + (isAuto() ? " selected" : "") + ">Auto — until fully trained</option>" + [[0.25, "15 minutes"], [1, "1 hour"], [3, "3 hours"], [8, "overnight (8 h)"], [24, "a day"], [72, "3 days"]].map(([v, l]) => '<option value="' + v + '"' + (!isAuto() && +v === +TR.hours ? " selected" : "") + ">" + l + "</option>").join("") + '<option value="custom"' + (!isAuto() && [0.25, 1, 3, 8, 24, 72].indexOf(+TR.hours) < 0 ? " selected" : "") + ">Custom…</option>")}</select>
@@ -1541,11 +1550,12 @@ Assistant: game tonight?</pre></div>
           : html`a <b>${n0(r.parameters)}</b>-weight model, about <b>${dur(r.seconds)}</b>, using ~${gb(r.memory)}. Limited by <b>${r.limit}</b>.`}</p>
         ${timeNote(ov, r)}
         ${bigger(r)}
-        <div class="tr-why">${r.why.map((w) => html`<details><summary><b>${w.name}</b><span>${w.value}</span></summary><div class="tr-eq small">${w.formula}</div><div class="tr-calc small">${w.numbers}</div><p class="muted small">${w.explain}</p></details>`)}</div>
+        <div class="tr-why xp-expert">${r.why.map((w) => html`<details ${xpIs("advanced") ? "open" : ""}><summary><b>${w.name}</b><span>${w.value}</span></summary><div class="tr-eq small">${w.formula}</div><div class="tr-calc small">${w.numbers}</div><p class="muted small">${w.explain}</p></details>`)}</div>
         <p class="small"><b>Expect:</b> ${r.expect.level}</p>
-        ${TR.edited ? html`<button class="btn" data-tr-act="use-rec">Use these settings</button>` : html`<p class="faint small">These are in the settings below.</p>`}</section>
+        <div class="xp-expert">${TR.edited ? html`<button class="btn" data-tr-act="use-rec">Use these settings</button>` : html`<p class="faint small">These are in the settings below.</p>`}</div></section>
       <section class="card tr-span2" id="tr-settings"><h2 class="tr-h">Settings</h2>
-        <div class="row wrap tr-presets">
+        <div class="xp-help xp-beginner"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><p>Start uses the recommended settings, worked out from this hardware and the data you chose. Pick a new model or one to continue, then press Start.</p></div>
+        <div class="row wrap tr-presets xp-expert">
           <button class="btn small primary" data-tr-act="reset-settings">Config for hardware and training dataset</button>
           <button class="btn small" data-tr-act="save-settings">Save settings preset</button>
           <button class="btn small" data-tr-act="goto-json" title="download, upload or paste these settings as JSON">JSON file ↑</button>
@@ -1554,15 +1564,15 @@ Assistant: game tonight?</pre></div>
           ${TR.preset ? html`<button class="btn small danger" data-tr-act="delete-preset">Delete preset</button>` : ""}
           <span class="spacer"></span>
           <span class="small ${!TR.preset && TR.edited && TR.formFrom && !TR.formFrom.endsWith("changed since") ? "good-t" : TR.edited && (!TR.preset || presetChanged()) ? "warn-t" : "faint"}">${TR.preset ? (presetChanged() ? "“" + TR.preset + "”, changed since saved" : "using “" + TR.preset + "”") : TR.edited && TR.formFrom ? "set from " + TR.formFrom : TR.edited ? "your own settings (not saved as a preset)" : "configured for this hardware and data"}</span></div>
-        <p class="faint small">${TR.edited ? "Recommended would be: " + n0(params(r.settings.vocab_size, r.settings.context, r.settings.dim, r.settings.layers)) + " weights (V " + n0(r.settings.vocab_size) + ", T " + r.settings.context + ", d " + r.settings.dim + ", L " + r.settings.layers + "), " + n0(r.settings.steps) + " steps." : "Worked out from this machine's hardware and the data you ticked (see “Recommended” above for every reason). Change anything; Save keeps it for next time."}</p>
-        <div class="tr-form">
+        <p class="faint small xp-expert">${TR.edited ? "Recommended would be: " + n0(params(r.settings.vocab_size, r.settings.context, r.settings.dim, r.settings.layers)) + " weights (V " + n0(r.settings.vocab_size) + ", T " + r.settings.context + ", d " + r.settings.dim + ", L " + r.settings.layers + "), " + n0(r.settings.steps) + " steps." : "Worked out from this machine's hardware and the data you ticked (see “Recommended” above for every reason). Change anything; Save keeps it for next time."}</p>
+        <div class="tr-form xp-expert">
           ${field("vocab_size", "Vocabulary V", "tokens the BPE tokenizer learns (≥ 256)")}${field("context", "Context T", "tokens it sees at once")}${field("dim", "Width d", "numbers per token; must divide by heads")}
           ${field("layers", "Layers L", "transformer blocks")}${field("heads", "Heads h", "parallel attention lookups")}${field("batch_size", "Batch B", "windows in one batch")}${field("grad_accum", "Accumulate ×", "batches averaged per update (steadier; 1 = off)")}
           ${field("steps", TR.q.on ? "Steps (maximum)" : "Steps", TR.q.on ? "the most it may take; it stops sooner when good enough" : "updates to make")}${field("learning_rate", "Learning rate η", "peak step size (1e-3 is a good start)")}${field("warmup", "Warm-up", "steps to ramp η up from 0")}
           ${field("weight_decay", "Weight decay λ", "AdamW's shrink per step")}${field("eval_every", "Check every", "steps between validation checks")}${field("dropout", "Dropout", "share of values zeroed while training (0–0.5); stops memorising small data")}${field("save_every", "Save every", "steps between checkpoints (0 = only at the end)")}
           <label class="tr-field"><span>Device</span><select class="select" data-tr-set="device">${raw(["auto", "cpu", "cuda", "mps"].map((d) => '<option' + (s.device === d ? " selected" : "") + ">" + d + "</option>").join(""))}</select><span class="faint small">auto: each machine uses its GPU when it has one</span></label>
           <label class="tr-field"><span>Learn only the replies</span><label class="row"><input type="checkbox" data-tr-set="assistant_only" ${s.assistant_only ? "checked" : ""}> on conversations, no loss on User: turns</label><span class="faint small">for chatbots: it learns to answer, not to ask</span></label></div>
-        <div class="tr-calc small">N = ${n0(N)} weights · training memory ≈ 16·N + activations = ${gb(16 * N)} + ${gb(act)} = <b>${gb(16 * N + act)}</b> · ${f(fl, 3)} FLOPs per step · ≈ <b>${dur(fl * s.steps / r.speed)}</b> at the estimated speed${+s.dim % +s.heads ? html` · <span class="bad-t">width must divide by heads</span>` : ""}${16 * N + act > (hw.gpu && s.device !== "cpu" ? hw.gpu.vram : hw.ram_free) ? html` · <span class="bad-t">more than the free memory!</span>` : ""}</div>
+        <div class="tr-calc small xp-expert">N = ${n0(N)} weights · training memory ≈ 16·N + activations = ${gb(16 * N)} + ${gb(act)} = <b>${gb(16 * N + act)}</b> · ${f(fl, 3)} FLOPs per step · ≈ <b>${dur(fl * s.steps / r.speed)}</b> at the estimated speed${+s.dim % +s.heads ? html` · <span class="bad-t">width must divide by heads</span>` : ""}${16 * N + act > (hw.gpu && s.device !== "cpu" ? hw.gpu.vram : hw.ram_free) ? html` · <span class="bad-t">more than the free memory!</span>` : ""}</div>
         <div class="row wrap mt">
           <label class="tr-field inline"><span>Model</span><select class="select" data-tr-act="model-pick"><option value="">New model…</option>${raw(ov.models.map((m) => '<option value="' + esc(m.name) + '"' + (TR.resume && TR.model === m.name ? " selected" : "") + ">Continue " + esc(m.name) + "</option>").join(""))}</select></label>
           ${TR.resume ? "" : html`<input class="input" data-tr-act="model-name" placeholder="name (optional)" value="${TR.model}" style="width:180px">`}
@@ -1581,7 +1591,7 @@ Assistant: game tonight?</pre></div>
         <div class="tr-charts"><div><h4>Loss (lower is better)</h4><canvas class="tr-cv tall" id="tr-loss"></canvas><p class="faint small"><span class="tr-sw a"></span>training (smoothed) <span class="tr-sw b"></span>validation <span class="tr-sw c"></span>random guess ln V</p></div>
           <div><h4>Learning rate η(t)</h4><canvas class="tr-cv" id="tr-lr"></canvas><p class="faint small" id="tr-lr-note"></p><h4>Gradient norm (before clipping)</h4><canvas class="tr-cv short" id="tr-grad"></canvas></div></div>
         <div id="tr-qlive"></div>
-        <details class="mt"><summary>Training log</summary><pre class="tr-pre tr-log" id="tr-logbox"></pre></details></section>
+        <details class="mt xp-expert" ${xpIs("advanced") ? "open" : ""}><summary>Training log</summary><pre class="tr-pre tr-log" id="tr-logbox"></pre></details></section>
       ${savedModels()}</div>`;
   }
   // What the chosen time means: Auto's plan, a run cut short by the clock (offer Auto), or one that finishes early on purpose.
@@ -1620,7 +1630,7 @@ Assistant: game tonight?</pre></div>
   }
   function stopWhen() {
     const q = TR.q, ps = qPrompts();
-    return html`<section class="card tr-span2"><h2 class="tr-h">Stop when</h2>
+    return html`<section class="card tr-span2 xp-expert"><h2 class="tr-h">Stop when</h2>
       <div class="seg"><button class="${q.on ? "" : "on"}" data-tr-act="q-off">after the steps above</button><button class="${q.on ? "on" : ""}" data-tr-act="q-on">it's good enough</button></div>
       ${!q.on ? html`<p class="faint small">Trains for exactly the steps set above.</p>` : html`
       <p class="small">At every validation check it asks the model these prompts (temperature 0.3) and grades each reply: <b>it passes if the reply contains any of the expected words</b>. Training stops as soon as ${q.target_loss !== "" ? "the pass rate and the target loss are both reached" : "enough pass"}, or when validation hasn't improved for ${q.give_up} checks in a row (then it tells you what's missing). The steps above become the <b>maximum</b>, so set them high.</p>
@@ -2153,15 +2163,18 @@ Assistant: game tonight?</pre></div>
     }
     else if (a === "start") {
       if (pausedOf(TR.resume && TR.model) && !confirm("Continue " + TR.model + " with the settings above?\n\nThis drops its paused run. To carry on the paused run as it was, press Resume instead.")) return;
-      const body = { data: TR.sel, settings: TR.form, resume: TR.resume, keep_best: TR.resume ? TR.keepBest : undefined, model: TR.resume ? TR.model : (TR.model || "").trim() || undefined, machines: TR.machines.length ? TR.machines : undefined, share: TR.together !== "fastest", together: TR.together, both: TR.both,
-        quality: TR.q.on ? { on: true, prompts: qPrompts().filter((p) => p.prompt.trim()).map((p) => ({ prompt: p.prompt, answer: p.answer || "", expect: String(p.expect || "").split(",").map((x) => x.trim()).filter(Boolean) })), pass: TR.q.pass, target_loss: TR.q.target_loss, give_up: TR.q.give_up || 10, match: TR.q.match } : undefined };
+      // Beginner: the form is folded away, so always send the recommended settings for this hardware and data
+      const body = { data: TR.sel, settings: xpIs("beginner") ? recSettings() : TR.form, resume: TR.resume, keep_best: TR.resume ? TR.keepBest : undefined, model: TR.resume ? TR.model : (TR.model || "").trim() || undefined, machines: TR.machines.length ? TR.machines : undefined, share: TR.together !== "fastest", together: TR.together, both: TR.both,
+        quality: TR.q.on && !xpIs("beginner") ? { on: true, prompts: qPrompts().filter((p) => p.prompt.trim()).map((p) => ({ prompt: p.prompt, answer: p.answer || "", expect: String(p.expect || "").split(",").map((x) => x.trim()).filter(Boolean) })), pass: TR.q.pass, target_loss: TR.q.target_loss, give_up: TR.q.give_up || 10, match: TR.q.match } : undefined };
       const r = await post("/api/train/start", body);
       if (r) { toast("Training " + r.model); TR.lines = []; TR.since = 0; TR.status = null; TR.model = TR.resume ? TR.model : ""; saveForm(); await loadOverview(); poll(); }
     }
     else if (a === "ft-start") {
       if (FT.starting) return;
       const of = (stage) => FT.sel.filter((id) => FT.ov.sets.some((x) => x.id === id && x.stage === stage));
-      const body = { base: FT.base, sft: of("sft"), dpo: of("dpo"), max_examples: +FT.max || 50000, epochs: +FT.epochs || 1, name: FT.name.trim() || undefined };
+      const beginner = xpIs("beginner");   // folded away at Beginner: the recommended 50,000 examples, one pass
+      const body = { base: FT.base, sft: of("sft"), dpo: of("dpo"), max_examples: beginner ? 50000 : +FT.max || 50000, epochs: beginner ? 1 : +FT.epochs || 1, name: FT.name.trim() || undefined };
+      if (xpIs("advanced")) ["context", "learning_rate", "dpo_learning_rate", "lora_r", "grad_accum"].forEach((k) => { const v = String(FT[k] || "").trim(); if (v) body[k] = v; });
       FT.starting = true; paint();
       let r;
       try { r = await post("/api/train/finetune/start", body); } finally { FT.starting = false; }

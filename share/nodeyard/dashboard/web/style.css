@@ -1167,8 +1167,8 @@ body.desk-mode:has(#ny-player.on) .desk-page { padding-bottom: 84px; }
 
 /* Sub-tabs: the bar shown for a merged sidebar tab (Network, Health, Tools) */
 #subtabs:not(:empty){display:flex;gap:4px;flex-wrap:wrap;margin:0 0 14px;border-bottom:1px solid var(--line)}
-#subtabs .subtab{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;color:var(--ink3);font-size:13px;font-weight:600;border-bottom:2px solid transparent;text-decoration:none;white-space:nowrap}
-#subtabs .subtab:hover{color:var(--ink)}
+#subtabs .subtab{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;color:var(--muted);font-size:13px;font-weight:600;border-bottom:2px solid transparent;text-decoration:none;white-space:nowrap}
+#subtabs .subtab:hover{color:var(--text)}
 #subtabs .subtab.on{color:var(--accent);border-bottom-color:var(--accent)}
 #subtabs .subtab .icon{width:15px;height:15px}
 /* Logs tab: the diagnostic event list */
@@ -1176,14 +1176,14 @@ body.desk-mode:has(#ny-player.on) .desk-page { padding-bottom: 84px; }
 .log-row{display:flex;gap:10px;align-items:baseline;padding:7px 12px;border-bottom:1px solid var(--line);font-size:13px}
 .log-row:last-child{border-bottom:0}
 .log-row.crit{background:rgba(255,90,106,.07)}
-.log-when{color:var(--ink3);white-space:nowrap;font-size:12px;min-width:148px}
-.log-who{color:var(--ink3);min-width:84px;white-space:nowrap}
+.log-when{color:var(--muted);white-space:nowrap;font-size:12px;min-width:148px}
+.log-who{color:var(--muted);min-width:84px;white-space:nowrap}
 .log-msg{flex:1;min-width:0}
 
 /* Settings Main/Accessibility sub-tabs */
 .setsub{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 14px;border-bottom:1px solid var(--line)}
-.setsub .subtab{background:none;border:0;cursor:pointer;padding:8px 16px;color:var(--ink3);font-size:13px;font-weight:600;border-bottom:2px solid transparent}
-.setsub .subtab:hover{color:var(--ink)}
+.setsub .subtab{background:none;border:0;cursor:pointer;padding:8px 16px;color:var(--muted);font-size:13px;font-weight:600;border-bottom:2px solid transparent}
+.setsub .subtab:hover{color:var(--text)}
 .setsub .subtab.on{color:var(--accent);border-bottom-color:var(--accent)}
 
 /* ---- Train AI (train.js) ---- */
@@ -1428,3 +1428,78 @@ button.tr-tok:hover { border-color: var(--accent); }
 .nn-piece .tr-calc { margin: 6px 0 0; white-space: normal; }
 @media (max-width: 1100px) { .tr-learn { grid-template-columns: 1fr; } .tr-lessons { position: static; flex-direction: row; overflow-x: auto; } .tr-lessons button { white-space: nowrap; } }
 @media (max-width: 860px) { .tr-grid2, .tr-two, .tr-charts, .tr-sliders { grid-template-columns: 1fr; } .tr-msg { max-width: 95%; } }
+
+/* ---- experience level (Settings > Experience level) ----
+   theme.js puts data-experience on <html> before paint. Mark a control .xp-expert to fold it away for
+   beginners, .xp-advanced to show it only in advanced, .xp-beginner for beginner-only help. */
+html[data-experience="beginner"] .xp-expert { display: none !important; }
+html:not([data-experience="advanced"]) .xp-advanced { display: none !important; }
+html:not([data-experience="beginner"]) .xp-beginner { display: none !important; }
+.xp-levels { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 12px 0 0; padding: 0; border: 0; min-width: 0; }
+.xp-levels legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+.xp-opt { display: grid; gap: 6px; align-content: start; padding: 13px 14px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); cursor: pointer; transition: border-color .15s, background-color .15s; }
+.xp-opt:hover { border-color: var(--line2); }
+.xp-opt:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--panel)); box-shadow: inset 0 0 0 1px var(--accent); }
+.xp-opt:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.xp-opt .xp-name { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; }
+.xp-opt .xp-name input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); flex: none; }
+.xp-opt .xp-tag { margin-left: auto; font-size: 11px; font-weight: 500; color: var(--muted); }
+.xp-opt p { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.xp-opt ul { margin: 2px 0 0; padding-left: 17px; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.xp-help { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--info) 28%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--info) 9%, transparent); font-size: 13px; line-height: 1.5; color: var(--text); }
+.xp-help .icon { flex: none; margin-top: 2px; color: var(--info); }
+.xp-help p { margin: 0; }
+.xp-sum { display: grid; gap: 4px; margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel2); font-size: 13px; }
+.xp-sum b { font-weight: 600; }
+.xp-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 12px; margin: 8px 0 4px; }
+.xp-fields label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.xp-fields .input, .xp-fields .select { width: 100%; }
+@media (max-width: 760px) { .xp-levels { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .xp-opt { transition: none; } }
+
+/* ---- polish ---- */
+/* the header keeps one line: the subtitle shortens with an ellipsis and the status pill never wraps */
+.top > div:first-child { min-width: 0; flex: 0 1 auto; }
+.top h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (min-width: 961px) { .top > div:first-child { min-width: 96px; } }
+.top .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#status { white-space: nowrap; flex: none; }
+/* segmented tabs scroll sideways on a narrow screen instead of pushing the page wider */
+.seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.seg::-webkit-scrollbar { display: none; }
+.seg button { flex: none; white-space: nowrap; }
+/* light themes over a dark background picture: a lighter veil, so dark text stays readable */
+:root[data-theme="light"] #ny-bg .dim, :root[data-theme="solarized-light"] #ny-bg .dim,
+:root[data-theme="rose"] #ny-bg .dim, :root[data-theme="paper"] #ny-bg .dim { opacity: .8 !important; }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) #ny-bg .dim { opacity: .8 !important; } }
+/* an empty count badge drew as a small grey dash next to every section */
+.nav a .n:empty, .mobile-menu-list a .n:empty { display: none; }
+/* phones: the header keeps search, devices, fix, status and refresh; theme, full refresh and the downloads are in the More menu */
+@media (max-width: 560px) {
+  #export-log, #fullrefresh, #theme { display: none; }
+  .fix-btn span { display: none; }
+  .top h1 { overflow: hidden; text-overflow: ellipsis; }
+}
+/* mid-size screens: the search folds to its icon before the page title gets squeezed */
+@media (min-width: 961px) and (max-width: 1320px) {
+  .search { min-width: 0; }
+  .search .label, .search .kbd { display: none; }
+}
+@media (min-width: 961px) and (max-width: 1100px) {
+  .device-toggle span { display: none; }
+  #status { width: 10px; height: 10px; padding: 0; border: 0; background: transparent; gap: 0; overflow: visible; }
+  #status span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+}
+@media (min-width: 961px) and (max-width: 1599px) {
+  .shell.devs-on .search { min-width: 0; }
+  .shell.devs-on .search .label, .shell.devs-on .search .kbd { display: none; }
+}
+@media (min-width: 961px) and (max-width: 1439px) {
+  .shell.devs-on #status { width: 10px; height: 10px; padding: 0; border: 0; background: transparent; gap: 0; overflow: visible; }
+  .shell.devs-on #status span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+}
+/* below 1280px a docked devices panel leaves the page too narrow, so it floats over the page instead */
+@media (min-width: 961px) and (max-width: 1279px) {
+  .shell.devs-on { grid-template-columns: 236px minmax(0, 1fr); }
+  .shell.devs-on .devices { position: fixed; z-index: 45; top: 64px; right: 10px; bottom: 10px; width: 340px; height: auto; border: 1px solid var(--line2); border-radius: 14px; background: var(--bg2); box-shadow: var(--shadow); }
+}

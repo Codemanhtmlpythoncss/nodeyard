@@ -35,6 +35,7 @@ PRESETS = ("aurora", "sunset", "ocean", "nebula", "forest", "graphite", "galaxy"
 DEFAULT_BG = {"kind": "preset", "preset": PRESETS[0], "v": 0, "blur": 0, "dim": 0, "default": True}
 LISTEN_RE = re.compile(r"^[a-z0-9.:]+(,[a-z0-9.:]+)*$")  # each item is then checked on its own
 ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "NODEYARD_COLOR": "never"}
+EXPERIENCE_LEVELS = ("beginner", "knowledgeable", "advanced")   # Settings > Experience level
 CHAT_DEFAULTS = {"system": "", "temperature": 0.7, "max_tokens": 1024, "compress": "auto", "web": False,
                  "skills_auto": True, "autofix": False, "files": "ask", "context_length": 8192, "context_max": False}
 
@@ -289,6 +290,23 @@ class Settings:
             self._save_prefs(prefs)
         return {"chat_defaults": candidate}
 
+    # -- experience level ----------------------------------------------------------------------------
+    def experience(self, prefs=None):
+        """How much of the dashboard to show: beginner, knowledgeable (the default) or advanced."""
+        p = self.prefs() if prefs is None else prefs
+        value = p.get("experience")
+        return value if value in EXPERIENCE_LEVELS else "knowledgeable"
+
+    def set_experience(self, body):
+        mode = body.get("mode") if isinstance(body, dict) else None
+        if mode not in EXPERIENCE_LEVELS:
+            raise SettingsError("Choose beginner, knowledgeable or advanced.")
+        with self.lock:
+            prefs = self.prefs()
+            prefs["experience"] = mode
+            self._save_prefs(prefs)
+        return {"experience": mode}
+
     def view(self, token):
         st = (self.ctx.store.snapshot()["state"] or {})
         split = (st.get("ai") or {}).get("split") or {}
@@ -307,6 +325,7 @@ class Settings:
             "background_library": [dict(e, video=e.get("kind") in VIDEO_KINDS) for e in self.prefs().get("bg_library") or []],
             "background_presets": list(PRESETS),
             "chat_defaults": self.chat_defaults(p),
+            "experience": self.experience(p),
             "public": self.public_state(),
             "https": {"url": tsserve.https_url(getattr(self.args, "port", 9092) or 9092, max_age=10), "tailscale": bool(shutil.which("tailscale"))},
             "listen_addrs": list(getattr(self.ctx, "listen_addrs", []) or []),
@@ -899,6 +918,7 @@ def register(ctx, args):
 
     ctx.get_routes.update({
         "/api/settings": wrap(lambda h, q: s.view(h._token())),
+        "/api/settings/experience": wrap(lambda h, q: {"experience": s.experience(s.prefs())}),
         "/api/doctor": wrap(lambda h, q: {"doctor": s.doctor(bool(q.get("fresh")))}),
         "/api/background": background,
         "/api/commands": wrap(lambda h, q: {"commands": s.commands(), "public": h._forwarded() is not None}),
@@ -907,6 +927,7 @@ def register(ctx, args):
         "/api/update/run": update_all,
         "/api/settings/password": wrap(lambda h, b: s.set_password(b, h._token())),
         "/api/settings/chat-defaults": wrap(lambda h, b: s.set_chat_defaults(b)),
+        "/api/settings/experience": wrap(lambda h, b: s.set_experience(b)),
         "/api/settings/signout-all": wrap(lambda h, b: s.signout_all()),
         "/api/settings/remember": wrap(lambda h, b: s.remembered_set(b)),
         "/api/settings/remember-forget": wrap(lambda h, b: s.remembered_forget(b)),
