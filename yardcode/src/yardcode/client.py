@@ -50,6 +50,21 @@ class Completion:
         return int(self.usage.get("prompt_tokens") or self.timings.get("prompt_n") or 0)
 
     @property
+    def cached_tokens(self):
+        """Prompt tokens the server took from its cache this step instead of reading them again."""
+        v = self.timings.get("cache_n")
+        if v is None:
+            v = (self.usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        return int(v or 0)
+
+    @property
+    def read_tokens(self):
+        """Prompt tokens the model really read this step (not the ones from its cache)."""
+        if self.timings.get("prompt_n") is not None:
+            return int(self.timings.get("prompt_n") or 0)
+        return max(0, self.prompt_tokens - self.cached_tokens)
+
+    @property
     def tokens_per_second(self):
         v = self.timings.get("predicted_per_second")
         if v:

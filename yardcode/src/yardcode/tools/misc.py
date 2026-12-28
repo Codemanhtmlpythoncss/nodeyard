@@ -35,9 +35,9 @@ class TodoWrite(Tool):
             clean.append({"content": str(t["content"]).strip(), "status": st, "activeForm": str(t.get("activeForm") or t["content"]).strip()})
         same = [(t["content"], t["status"]) for t in clean] == [(t.get("content"), t.get("status")) for t in (getattr(ctx, "todos", None) or [])]
         ctx.todos = clean
-        if same and clean:
+        if same:   # (an empty list sent again counts too)
             return Result("The task list is unchanged, so nothing was updated. Don't call TodoWrite again until a task's status changes: "
-                          "do the current task now.", summary="Unchanged")
+                          "do the current task now.", summary="Unchanged", meta={"noop": True})
         if ctx.frontend and hasattr(ctx.frontend, "todos"):
             ctx.frontend.todos(clean)
         done = sum(1 for t in clean if t["status"] == "completed")

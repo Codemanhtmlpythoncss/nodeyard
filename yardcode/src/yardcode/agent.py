@@ -14,6 +14,7 @@ import time
 from . import compact, hooks, memory, util
 from .client import APIError, Cancelled, parse_text_tool_calls
 from .frontend import Frontend
+from .loopguard import LoopGuard
 from .perms import Permissions
 from .session import Session
 from .tools.base import Context, Result, Tool, ToolError, need, parse_args
@@ -115,6 +116,7 @@ class Agent:
         self._tools_key = None
         self.turns_in_run = 0
         self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
+        self.guard = LoopGuard()   # stops the same calls being made over and over (loopguard.py)
         self.music_on = False
 
     # ---- prompt ------------------------------------------------------------------------------------------
@@ -259,6 +261,7 @@ class Agent:
         self.recent_fail = {}
         self.turns_in_run = 0
         self.todo_streak = 0
+        self.guard.reset()
         if not self.music_on and MUSIC_WORDS.search(text or ""):
             self.music_on = True
         if self.depth == 0:
@@ -318,7 +321,7 @@ class Agent:
         while True:
             self.turns_in_run += 1
             if self.turns_in_run > self.max_turns:
-                self.fe.warn("Stopped after %d steps. Say \"continue\" to keep going." % self.max_turns)
+                self.fe.stopped("steps", "Stopped after %d steps, the limit for one answer. Say \"continue\" to let it carry on." % self.max_turns)
                 return final
             self.maybe_compact()
             try:
@@ -396,6 +399,10 @@ class Agent:
                     self.session.add(result_msg)
             if self.stop.is_set():
                 return final
+            if self.guard.end_step():
+                self.fe.stopped("loop", "Stopped: the AI kept repeating the same steps (%s) and wasn't getting anywhere. "
+                                        "Try asking in other words, or say \"continue\" to let it try again." % self.guard.describe())
+                return final
 
     def context_status(self):
         used = self.context_used()
@@ -424,6 +431,8 @@ class Agent:
         def on_tool(i, c):
             if not state["first"]:
                 state["first"] = True
+            if self.depth == 0:
+                fe.tool_tokens(1)
 
         msgs = self.build_messages()
         est = self.overhead_tokens() + compact.estimate(self.session.messages)
@@ -488,6 +497,15 @@ class Agent:
             res = Result("Missing required argument%s: %s" % ("s" if len(missing) > 1 else "", ", ".join(missing)), error=True, summary="Bad arguments")
             fe.tool_result(cid, tool.name, res, self.depth)
             return self._tool_msg(call, res.text)
+        # the same call again: answer from what the model already has, or refuse it (loopguard.py)
+        verdict, prior = self.guard.before(tool.name, args, tool.kind)
+        if verdict != LoopGuard.RUN:
+            if verdict == LoopGuard.REFUSE:
+                res = Result(prior, error=True, summary="Repeated call, not run")
+            else:
+                res = Result(self.guard.reused_text(prior), summary="Same result as before")
+            fe.tool_result(cid, tool.name, res, self.depth)
+            return self._tool_msg(call, res.text)
 
         # permission
         decision = self.perms.decide(tool, args)
@@ -508,6 +526,7 @@ class Agent:
                     denial = "the user said no" + (": " + feedback if feedback else ". Don't retry the same thing; ask what they'd prefer or take another approach")
         if denial:
             res = Result("Permission denied: %s." % denial, error=True, summary="Denied")
+            self.guard.after(tool.name, args, tool.kind, res.text, error=True)
             fe.tool_result(cid, tool.name, res, self.depth)
             return self._tool_msg(call, res.text)
         if self.depth == 0:
@@ -537,6 +556,7 @@ class Agent:
         if tool.name == "WebSearch" and not res.error:
             for u in re.findall(r"^\s+(https?://\S+)$", text, re.M):
                 self.perms.known_urls.add(u)
+        res.text += self.guard.after(tool.name, args, tool.kind, text, res.error, res.summary, noop=bool(res.meta.get("noop")))
         # a call that keeps failing the same way gets a nudge
         key = (tool.name, json.dumps(args, sort_keys=True)[:300])
         if res.error:
