@@ -18,7 +18,8 @@ from .files import SKIP_DIRS, glob_to_regex, walk_files
 class TodoWrite(Tool):
     name = "TodoWrite"
     kind = "read"
-    description = "Keep a task list for multi-step work: send the whole list each time, one item in_progress."
+    description = ("Keep a task list for long multi-step work: send the whole list each time, one item in_progress. "
+                   "Update it only when a task is finished, and do the work in between.")
     parameters = {"type": "object", "properties": {"todos": {"type": "array", "items": {"type": "object", "properties": {
         "content": {"type": "string"}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}},
         "required": ["content", "status"]}}}, "required": ["todos"]}

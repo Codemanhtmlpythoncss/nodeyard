@@ -808,7 +808,7 @@
     const out = []; let last = null;
     for (const m of raw || []) {
       if (m.role === "user") {
-        if (["ack", "tool", "hook", "summary"].includes(m.synthetic)) continue;
+        if (["ack", "tool", "hook", "summary", "nudge"].includes(m.synthetic)) continue;
         out.push({ role: "user", content: (m.content || "").replace(/\n\n<environment>[\s\S]*?<\/environment>\s*$/, "") }); last = null;
       } else if (m.role === "assistant") {
         if (m.synthetic) continue;
