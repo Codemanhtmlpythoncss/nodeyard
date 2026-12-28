@@ -22,6 +22,9 @@ from .tools.base import Context, Result, Tool, ToolError, need, parse_args
 
 MAX_TURNS_DEFAULT = 60
 
+TODO_LINE = ("- For long work with several steps you may keep a list with TodoWrite: write it once, update it only when a task is "
+             "finished, and do the work in between. Never call it twice in a row.\n")
+
 SYSTEM = """You are yardcode, a coding agent running in the user's terminal. You help with software engineering, system administration and research by using tools: reading and editing files, running commands, searching code and the web.
 
 # How to work
@@ -29,13 +32,13 @@ SYSTEM = """You are yardcode, a coding agent running in the user's terminal. You
 - Only use a tool when the request needs one. Answer greetings, small talk and things you already know directly, in one short reply — don't read files, run commands, search or check the weather unless the task calls for it.
 - When asked to write or show code — a script, function or snippet — put it in your reply in a code block by default. Only create or edit a file when the user asks you to save it, names a file to write, or is clearly working in a project on disk; never write a file to their home directory unprompted.
 - Find out facts with tools instead of guessing. Read a file before you edit it. Prefer Edit over Write for existing files, and Grep/Glob/LS over shell find/grep/ls.
-- For work with several steps, keep a list with TodoWrite and update it as you go.
-- Make the smallest change that solves the problem, match the existing style, and don't add things nobody asked for.
+%TODO%- Make the smallest change that solves the problem, match the existing style, and don't add things nobody asked for.
 - After changing code, check it: run the tests, linter or build if you can tell how.
 - Don't commit, push or delete things unless asked. Commands run on the user's real machine; the user approves risky ones. If something is denied, don't retry it: adapt or ask.
 - For current facts, news or documentation use WebSearch, then WebFetch the best results, and cite the addresses you used.
 - If you really need a decision or missing information, use AskUserQuestion.
 - When you finish, say what you did and anything the user must do next, in a few lines."""
+SYSTEM = SYSTEM.replace("%TODO%", TODO_LINE)
 
 SYSTEM_SMALL = """You are yardcode, a coding agent in the user's terminal. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two — do NOT call a tool. When asked to write a script or code, show it in a code block in your reply; only save it to a file if the user asks you to or names a file — never write a file to their home directory unprompted. Use tools only when the request needs them: to read, edit or run code (read a file before editing; don't guess), use Weather only when asked about the weather, and for other current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask. When done, say what you did in a few lines."""
 
@@ -53,6 +56,10 @@ CHAT_SYSTEM = """You are a helpful AI assistant in a chat. You can use tools whe
 - When you finish a task, say what you did in a few lines."""
 
 CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask."""
+
+TODO_DO_IT = ("Do the first task now with your other tools. If the task is to change code or text that is in the user's message, "
+              "write the whole changed version in your reply now: no tool is needed for that.")
+TODO_NUDGE = "[Stop planning: TodoWrite is off. Do the work now, not another plan. " + TODO_DO_IT + "]"
 
 MUSIC_TOOLS = {"MusicLibrary", "CreateMusicPlaylist"}
 MUSIC_WORDS = re.compile(r"\b(music|song|songs|track|tracks|playlist|playlists|album|artist|listen\w*|liked|vibe|tune|tunes|band)\b", re.I)
@@ -118,6 +125,8 @@ class Agent:
         self._tools_key = None
         self.turns_in_run = 0
         self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
+        self.todo_refused = 0  # such turns in this answer that were refused (see _until_answer)
+        self.todo_off = False  # TodoWrite taken away for the rest of the chat, after the model spammed it
         self.guard = LoopGuard()   # stops the same calls being made over and over (loopguard.py)
         self.music_on = False
 
@@ -136,7 +145,7 @@ class Agent:
     def system_prompt(self):
         """The same text every time (so a model server can keep its cache of it between conversations): anything that
         changes (date, folder, git state) goes into the first message instead, see environment()."""
-        key = (self.tier(), self.text_mode, self.music_on)
+        key = (self.tier(), self.text_mode, self.music_on, self.todo_off)
         if self._system_cache is not None and self._system_key == key:
             return self._system_cache
         chat = self.settings.get("persona") == "chat"
@@ -145,7 +154,7 @@ class Agent:
         elif chat:
             parts = [CHAT_SYSTEM_SMALL if key[0] == "tiny" else CHAT_SYSTEM]
         else:
-            parts = [SYSTEM_SMALL if key[0] == "tiny" else SYSTEM]
+            parts = [SYSTEM_SMALL if key[0] == "tiny" else (SYSTEM.replace(TODO_LINE, "") if self.todo_off else SYSTEM)]
         if self.system_extra:
             parts.append(self.system_extra)
         if self.memory_text and not self.depth:
@@ -190,10 +199,12 @@ class Agent:
         # Music tools only once the chat is about music: small models otherwise call them for anything.
         if not self.music_on:
             out = [x for x in out if x.name not in MUSIC_TOOLS]
+        if getattr(self, "todo_off", False):
+            out = [x for x in out if x.name != "TodoWrite"]
         return out
 
     def schemas(self):
-        key = (self.text_mode, self.tier(), self.music_on)
+        key = (self.text_mode, self.tier(), self.music_on, self.todo_off)
         if self._tools_cache is None or self._tools_key != key:
             self._tools_key = key
             self._tools_cache = [] if self.text_mode else [t.schema() for t in self.active_tools()]
@@ -279,6 +290,7 @@ class Agent:
         self.recent_fail = {}
         self.turns_in_run = 0
         self.todo_streak = 0
+        self.todo_refused = 0
         self.guard.reset()
         self.inbox.clear()   # (sent during the last answer, after it ended: the page sends those again)
         if not self.music_on and MUSIC_WORDS.search(text or ""):
@@ -404,12 +416,15 @@ class Agent:
                 if self.depth == 0 and self.inbox and not self.stop.is_set():
                     continue    # the user said more while it answered: read that too, in this same answer
                 return final
-            # Small models can get stuck rewriting their task list instead of working: count the turns
-            # that did nothing else, so _exec refuses TodoWrite on the third one.
-            if all(c["function"]["name"] == "TodoWrite" for c in calls):
-                self.todo_streak += 1
-            else:
-                self.todo_streak = 0
+            # Small models can get stuck rewriting their task list instead of working. On the third turn in a row that
+            # does nothing but TodoWrite, TodoWrite is taken away for the rest of the chat (the tool list changes once,
+            # so the model server reads the prompt again once: cheaper than more such turns) and _exec refuses it.
+            todo_only = all(self._is_todo(c["function"]["name"]) for c in calls)
+            self.todo_streak = self.todo_streak + 1 if todo_only else 0
+            if todo_only and self.todo_streak > 2 and not self.todo_off:
+                self.todo_off = True
+                self.fe.warn("TodoWrite is now off for this chat: the AI kept rewriting its task list instead of doing the work.")
+            refused_todo = todo_only and self.todo_off
             for call in calls:
                 if self.stop.is_set():
                     self._close_pending_calls()
@@ -422,6 +437,14 @@ class Agent:
                     self.session.add(result_msg)
             if self.stop.is_set():
                 return final
+            if refused_todo:
+                self.todo_refused += 1
+                if self.todo_refused >= 2:
+                    self.fe.stopped("loop", "Stopped: the AI kept trying to rewrite its task list (TodoWrite) instead of doing the work. "
+                                            "TodoWrite is now off for this chat. Say \"continue\" or \"just do it\" to let it try again.")
+                    return final
+                if not self.text_mode:   # (in text mode the refusal above already came as a user message)
+                    self.session.add({"role": "user", "_synthetic": "nudge", "content": TODO_NUDGE})
             if self.guard.end_step():
                 self.fe.stopped("loop", "Stopped: the AI kept repeating the same steps (%s) and wasn't getting anywhere. "
                                         "Try asking in other words, or say \"continue\" to let it try again." % self.guard.describe())
@@ -487,6 +510,10 @@ class Agent:
                 return t
         return None
 
+    def _is_todo(self, name):
+        t = self.find_tool(name)
+        return t is not None and t.name == "TodoWrite"
+
     def _tool_msg(self, call, text):
         return {"role": "tool", "tool_call_id": call["id"], "content": text, "_name": call["function"]["name"]}
 
@@ -500,9 +527,9 @@ class Agent:
             fe.tool_use(cid, name, "%s(?)" % name, {}, self.depth)
             fe.tool_result(cid, name, res, self.depth)
             return self._tool_msg(call, res.text)
-        if tool.name == "TodoWrite" and getattr(self, "todo_streak", 0) > 2:
-            res = Result("TodoWrite is paused: you have updated the task list several times in a row without doing any of the work. "
-                         "Do the current task now with the other tools, or give your answer.", error=True, summary="Paused")
+        if tool.name == "TodoWrite" and getattr(self, "todo_off", False):
+            res = Result("TodoWrite is turned off for this chat: you updated the task list several times in a row without doing any "
+                         "of the work. Don't call it again. " + TODO_DO_IT, error=True, summary="Off")
             fe.tool_use(cid, tool.name, "TodoWrite(...)", {}, self.depth)
             fe.tool_result(cid, tool.name, res, self.depth)
             return self._tool_msg(call, res.text)
