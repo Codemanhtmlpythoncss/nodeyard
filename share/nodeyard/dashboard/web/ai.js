@@ -13,7 +13,7 @@
     blocks: {}, wanted: (() => { try { return JSON.parse(store.get("ai.wanted", "") || "null"); } catch (e) { return null; } })(), loadingModel: null,
     tab: store.get("ai.tab", "chat"), targets: null, targetsAt: 0, ollama: null, ollamaAt: 0, disk: null, diskAt: 0, diskErr: "", chats: [], cur: null, stream: null,
     search: { q: "", sort: "downloads", results: null, loading: false, error: "", files: {}, open: "" }, key: "", useKey: false, locked: false,
-    attach: [], bridge: null, bridgePair: null, bridgeLoading: false, bridgeTimer: null,
+    attach: [], queued: {}, bridge: null, bridgePair: null, bridgeLoading: false, bridgeTimer: null,
     agentPrompt: null, agentPromptLoading: false,
   };
   const DEFAULT_CHAT_SETTINGS = { system: "", temperature: 0.7, max_tokens: 1024, compress: "auto", web: false, skills_auto: true, autofix: false, files: "ask", context_length: 8192, context_max: false };
@@ -381,11 +381,23 @@
       (run && mi != null && mi >= 0 ? '<label class="run-stdin"><span class="faint small">Input the program will read — one answer per line, if it asks for any (leave empty if it needs none):</span><textarea class="input small" data-ai-stdin rows="2" spellcheck="false" placeholder="e.g. for a rock-paper-scissors loop:&#10;rock&#10;quit">' + esc((r && r.stdin) || "") + "</textarea></label>" : "") +
       (r ? runOut(r) : "") + "</div>";
   };
+  const toolCallName = (body) => { const m = /<function=([\w.-]+)>/.exec(body) || /"name"\s*:\s*"([^"]{1,80})"/.exec(body); return m ? m[1] : ""; };
+  function toolTextNote(name, pending) {
+    const c = curChat(), skills = c && (c.skills_auto !== false || (c.plugins || []).length), what = name ? " (<b>" + esc(name) + "</b>)" : "";
+    return '<div class="agent-note tooltext" role="note"><svg class="icon"><use href="#i-warn"/></svg><span>' + (pending ? "The model is writing a tool call" + what + "…" :
+      "The model wrote a tool call" + what + " as text, so nothing ran: this answer was written without AI skills. " +
+      (skills ? "Press Regenerate to answer again with them." : "Turn them on with <code>/skills on</code> and ask again.")) + "</span></div>";
+  }
   function md(src, mi, pending) {
     if (mi != null && mi >= 0) A.blocks[mi] = [];
     let bi = 0;
     let think = "";
     src = (src || "").replace(/<think>([\s\S]*?)(<\/think>|$)/g, (m, t) => { think += t; return ""; });
+    // a tool call the model wrote as text (nothing runs it in a plain answer): a short note instead of raw XML
+    const tcalls = [];
+    src = src.split(/(```[\s\S]*?(?:```|$))/).map((part, k) => (k % 2 ? part :     // (not inside a code block: that one is shown)
+      part.replace(/<tool_call>([\s\S]*?)(?:<\/tool_call>|$)|<function=([\w.-]+)>[\s\S]*?(?:<\/function>|$)/g, (m, body, fn) => {
+        tcalls.push(fn || toolCallName(body || "")); return "\n\n\u0001T" + (tcalls.length - 1) + "\u0001\n\n"; }))).join("");
     // files the model made: taken out first, put back as file cards after the markdown
     const pf = parseFiles(src);
     src = pf.text.replace(/```[\w+#.-]*[ \t]*\n((?:\s*\u0001F\d+\u0001\s*)+)```/g, "$1");
@@ -437,7 +449,8 @@
     }
     if (inCode) out.push(codeBlock(lang, code.join("\n"), -1, bi++));   // (still being written: no Run yet)
     flushPara(); flushList();
-    const body = out.join("").replace(/<p>\u0001F(\d+)\u0001<\/p>/g, (m, k) => fileCard(pf.files[+k], mi, +k, pending)).replace(/\u0001F(\d+)\u0001/g, (m, k) => fileCard(pf.files[+k], mi, +k, pending));
+    const body = out.join("").replace(/<p>\u0001F(\d+)\u0001<\/p>/g, (m, k) => fileCard(pf.files[+k], mi, +k, pending)).replace(/\u0001F(\d+)\u0001/g, (m, k) => fileCard(pf.files[+k], mi, +k, pending))
+      .replace(/<p>\u0001T(\d+)\u0001<\/p>/g, (m, k) => toolTextNote(tcalls[+k], pending)).replace(/\u0001T(\d+)\u0001/g, (m, k) => toolTextNote(tcalls[+k], pending));
     return (think.trim() ? '<details class="think"' + (pending ? " open" : "") + '><summary>' + (pending ? '<span class="spin small"></span> ' : "") + 'Model reasoning</summary><div>' + esc(think.trim()).replace(/\n/g, "<br>") + "</div></details>" : "") + body + filesBar(pf, mi, pending);
   }
 
@@ -936,9 +949,9 @@
   const toolsHTML = (m) => {
     if (!m.agent) return "";
     const todo = m.todos && m.todos.length ? '<div class="toolcard todo"><b>Tasks</b>' + m.todos.map((x) => '<div class="' + esc(x.status) + '">' + (x.status === "completed" ? "☒ " : x.status === "in_progress" ? "◐ " : "☐ ") + esc(x.content) + "</div>").join("") + "</div>" : "";
-    const cards = groupTools(m.tools || []).map((g) => { const x = g.last, f = g.first;
-      return '<details class="toolcard ' + (x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b>" + (g.count > 1 ? '<span class="tcount" title="The same call, made ' + g.count + ' times">×' + g.count + "</span>" : "") +
-      " <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (x.status === "running" ? "running…" : "")) + "</span></summary>" +
+    const cards = groupTools(m.tools || []).map((g) => { const x = g.last, f = g.first, open = x.status === "running" && !m.pending;
+      return '<details class="toolcard ' + (open ? "bad" : x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b>" + (g.count > 1 ? '<span class="tcount" title="The same call, made ' + g.count + ' times">×' + g.count + "</span>" : "") +
+      " <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (open ? "No result" : x.status === "running" ? "running…" : "")) + "</span></summary>" +
       (f.text ? "<pre>" + esc(f.text) + "</pre>" : "") + (f.diff ? "<pre>" + esc(f.diff.join("\n")) + "</pre>" : "") + (x !== f && x.text && x.text !== f.text ? "<pre>" + esc(x.text) + "</pre>" : "") + "</details>"; }).join("");
     const p = m.perm, perm = p ? '<div class="permcard"><b>' + esc(p.tool) + "</b>: " + esc(p.reason || "needs your OK") + (p.risk ? '<div class="err">This ' + esc(p.risk) + ".</div>" : "") + (p.command ? "<pre>" + esc(p.command) + "</pre>" : "") + (p.target ? '<div class="mono small">' + esc(p.target) + "</div>" : "") +
       (p.diff ? "<pre>" + esc(p.diff.lines.join("\n")) + "</pre>" : "") + '<div class="row" style="gap:8px;margin-top:8px"><button class="btn primary small" data-ai="agent-allow">Allow</button>' + (p.suggest ? '<button class="btn small" data-ai="agent-always">Allow for this chat</button>' : "") + '<button class="btn small danger" data-ai="agent-deny">Deny</button></div></div>' : "";
@@ -953,8 +966,10 @@
       .then((r) => { if (!r.ok) restore(r.error || "Your answer didn't reach the AI. Try again."); })
       .catch(() => restore("Couldn't reach the dashboard server. Try again."));
   }
-  async function sendAgent(c, mine, text, t) {
-    c.messages.push(mine); A.attach = []; renderAttach();
+  // regen: answer the last message (already in the chat) again, from a fresh helper that gets the chat so far
+  async function sendAgent(c, mine, text, t, regen) {
+    if (regen) await postJSON("/api/ai/agent/reset", { chat: c.id }).catch(() => {});
+    else { c.messages.push(mine); A.attach = []; renderAttach(); }
     if (c.title === "New chat") c.title = text.slice(0, 48);
     const history = c.messages.slice(0, -1).filter((m) => !m.error && !m.pending).map((m) => ({ role: m.role, content: m.content || "" }));
     const msg = { role: "assistant", content: "", thinking: "", pending: true, agent: true, tools: [], todos: null, perm: null };
@@ -965,18 +980,18 @@
   }
   // One answer of the AI with skills: a new one (topts.body) or one picked up again (topts.seq, no body).
   async function agentTurn(c, msg, t, topts) {
-    const ctrl = new AbortController();
-    A.stream = { ctrl, chat: c.id, sid: topts.id, agent: true, queuedAt: 0 }; msg.pending = true; msg.error = ""; msg.lost = null; paintSend(); paintLast();
+    const ctrl = new AbortController(), st = { ctrl, chat: c.id, sid: topts.id, agent: true, queuedAt: 0 };
+    A.stream = st; msg.pending = true; msg.error = ""; msg.lost = null; paintSend(); paintLast();
     const queue = await queueWait(c, topts.body ? t : null);   // a picked-up answer is already on the model
-    const t0 = performance.now(); let raf = 0, usage = null, ended = false;
+    const t0 = performance.now(); let raf = 0, usage = null, ended = false, helperGone = false;
     // Over the whole answer: tokens written (text, thinking and tool calls) and the time they took, and prompt tokens read.
     let genTok = 0, genSec = 0, readTok = 0, cachedTok = 0;
-    const paint = () => { raf = 0; paintLast(); };
+    const paint = () => { raf = 0; paintLast(); }, schedule = () => { if (!raf) raf = requestAnimationFrame(paint); };
     // Each model step's text is a paragraph of its own; a step that says exactly what an earlier one said is dropped.
     const said = new Set(); let segFrom = msg.content.length, newSeg = false;
     const normText = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
     try {
-      for await (const ev of followTurn(Object.assign({}, topts, { signal: ctrl.signal, onState: turnState(msg, () => { if (!raf) raf = requestAnimationFrame(paint); }) }))) {
+      for await (const ev of followTurn(Object.assign({}, topts, { signal: ctrl.signal, onState: (s, info) => turnState(msg, schedule)(s, info) }))) {
         if (ev.type === "text") {
           if (ev.delta) { queue.end(); liveTok(1); }
           if (newSeg && ev.delta && msg.content.trim()) { msg.content = msg.content.replace(/\s*$/, "\n\n"); segFrom = msg.content.length; }
@@ -998,6 +1013,10 @@
         else if (ev.type === "permission") msg.perm = ev;
         else if (ev.type === "auto_allowed") msg.tools.push({ id: "auto-" + uid(), name: ev.tool, summary: ev.summary, status: "ok", result: "allowed automatically" });
         else if (ev.type === "todos") msg.todos = ev.items;
+        else if (ev.type === "injected") {   // a message sent with "Send now" went in: show it where the AI read it
+          const next = sentNowArrived(c, msg, ev);
+          if (next) { msg = next; said.clear(); segFrom = 0; newSeg = false; }
+        }
         else if (ev.type === "usage") {
           usage = ev;
           readTok += Math.max(0, +(ev.read != null ? ev.read : ev.prompt) || 0); cachedTok += +ev.cached || 0; liveReadTok(readTok);
@@ -1005,8 +1024,9 @@
         }
         else if (ev.type === "error") { msg.error = ev.text; if (/stopped in the middle/i.test(ev.text || "")) msg.cut = true; }
         else if (ev.type === "warn" && ev.text) { msg.notes = msg.notes || []; if (!msg.notes.some((n) => n.text === ev.text)) msg.notes.push({ text: ev.text, stop: ev.stop || "" }); }
+        if (ev.type === "exit") helperGone = true;
         if (ev.type === "done" || ev.type === "exit") ended = true;
-        if (!raf) raf = requestAnimationFrame(paint);
+        schedule();
       }
       if (!ended && !ctrl.signal.aborted && !msg.error && (msg.content || msg.tools.length)) { msg.cut = true; msg.error = CUT_TEXT; }
     } catch (e) {
@@ -1015,13 +1035,37 @@
       queue.end();
       if (ctrl.signal.aborted) { if (TTS.msg === msg) stopReading(); } else liveRead(msg, true);
       msg.pending = false; msg.perm = null; msg.conn = null;
-      if (!msg.error && !msg.content && !msg.tools.length && !(msg.notes && msg.notes.length)) msg.error = ctrl.signal.aborted ? "Stopped." : "The AI sent an empty answer.";
-      if (msg.error === "Stopped." && (msg.content || msg.tools.length)) msg.error = "";
+      // a tool that never answered (stopped, or the helper went away): say so instead of "running…" for ever
+      for (const x of msg.tools) if (x.status === "running") { x.status = "bad"; x.result = ctrl.signal.aborted ? "Stopped" : "No result"; }
+      if (helperGone && !msg.error) {
+        const why = "The AI's helper stopped before it finished (it may have crashed or run out of memory).";
+        if (msg.content) { msg.notes = msg.notes || []; msg.notes.push({ text: why + " This answer may be incomplete.", stop: "exit" }); }
+        else msg.error = why + " Try again.";
+      }
+      if (!msg.error && !msg.content && !(msg.notes && msg.notes.length))
+        msg.error = ctrl.signal.aborted ? "Stopped." : msg.tools.length ? "The AI used its tools but didn't write an answer." : "The AI sent an empty answer.";
+      if (msg.error === "Stopped." && msg.content) msg.error = "";
       const tps = genSec > 0 ? (genTok / genSec).toFixed(1) : usage && usage.tok_s ? usage.tok_s : 0;
       msg.meta = [tps ? tps + " tokens/s" : "", readTok ? readTok.toLocaleString() + " tokens read" : "", msg.tools.length ? msg.tools.length + " tool call" + (msg.tools.length === 1 ? "" : "s") : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
       A.stream = null; paintSend(); saveChats(); paintLast(); refreshChat(); refreshLoaded();
-      if (!msg.lost) setTimeout(() => { syncBack(c); autoRun(c, msg); }, 50);
+      if (!msg.lost) setTimeout(() => afterTurn(c, msg, st), 50);
     }
+  }
+  // "Send now" during an answer with skills: the AI took the message at its next step. The answer so far stays
+  // as it is, the message shows in the chat where the AI read it, and the rest of the answer goes in a new bubble.
+  function sentNowArrived(c, msg, ev) {
+    const q = A.queued[c.id] || [], k = q.findIndex((x) => x.id === ev.id);
+    const text = k >= 0 ? q[k].text : String(ev.text || "");
+    if (k >= 0) { q.splice(k, 1); renderQueue(); }
+    if (!text.trim() || (ev.id && c.messages.some((m) => m.qid === ev.id))) return null;   // (seen already: an answer picked up again)
+    msg.pending = false; msg.perm = null; msg.conn = null;
+    const at = c.messages.indexOf(msg);
+    if (at >= 0 && !msg.content && !msg.thinking && !msg.tools.length && !(msg.notes && msg.notes.length)) c.messages.splice(at, 1);
+    const next = { role: "assistant", content: "", thinking: "", pending: true, agent: true, tools: [], todos: msg.todos, perm: null, t0: Date.now() };
+    c.messages.push({ role: "user", content: text, qid: ev.id || uid(), sentNow: true }, next);
+    if (A.cur === c.id) renderThread();
+    saveChats();
+    return next;
   }
 
 
@@ -1216,15 +1260,17 @@
         <button class="btn small" data-ai="chat-settings" aria-label="Chat settings">Settings</button><button class="btn small" data-ai="clear-chat">Clear</button></header>
         <div class="chat-settings hide" id="chat-settings"></div>
         <div class="thread" id="thread" aria-live="polite"></div>
+        <div class="queue-list hide" id="queue-list" aria-live="polite"></div>
         <div class="attach-list hide" id="attach-list"></div>
         <form class="composer" id="composer"><button type="button" class="btn icon-btn" data-ai="attach" title="Attach several text, code, or image files. Images are sent to vision-capable models for OCR. You can also drop or paste files." aria-label="Attach files"><svg class="icon"><use href="#i-clip"/></svg></button>
           <input type="file" id="attach-input" accept="text/*,application/json,image/png,image/jpeg,image/webp,image/gif,image/bmp,.yaml,.yml,.toml,.py,.js,.ts,.sh,.log,.csv,.md" multiple hidden>
           <textarea id="prompt" rows="1" placeholder="Message the model…  (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
           <button type="button" class="btn icon-btn talk-btn" data-ai="talk" title="Voice chat: talk to it, it answers out loud" aria-label="Voice chat">🎙</button>
           <button class="btn primary" type="submit" id="send">Send</button></form><div class="talk-state hide" id="talk-state" aria-live="polite"></div><div class="faint small" id="chat-note"></div><div class="dropzone" id="dropzone">Drop files to attach them</div></section></div>`);
-    renderAttach();
+    renderAttach(); renderQueue();
     refreshChat(true);
     const ta = $("#prompt"); if (ta) ta.focus();
+    setTimeout(() => flushQueue(curChat()), 0);   // queued here while you were in another chat, and that answer is over
   }
   // Live speed of the answer being written, for the line under the box: tokens in the last few seconds.
   function liveTok(n) { const st = A.stream; if (!st || !n) return; st.tok = (st.tok || 0) + n; if (!st.hist) st.hist = [[performance.now(), 0]]; }
@@ -1285,10 +1331,81 @@
   // and Stop always works: it ends the request and tells the model to stop working on it.
   function paintSend() {
     const b = $("#send"); if (!b) return;
+    const ta = $("#prompt"), ph = A.stream ? "Type your next message: Enter queues it until the answer ends" : "Message the model…  (Enter to send, Shift+Enter for a new line)";
+    if (ta && ta.placeholder !== ph) ta.placeholder = ph;
     const c = curChat(), t = c && findTarget(c.target);
     if (A.loadingModel) { b.type = "button"; delete b.dataset.ai; b.textContent = "Loading…"; b.classList.remove("danger"); b.disabled = true; b.title = "The model is loading; your message goes out when it is ready"; return; }
     if (A.stream) { b.type = "button"; b.dataset.ai = "stop"; b.textContent = "Stop"; b.classList.remove("primary"); b.classList.add("danger"); b.disabled = false; b.title = "Stop the answer"; }
     else { b.type = "submit"; delete b.dataset.ai; b.textContent = "Send"; b.classList.add("primary"); b.classList.remove("danger"); b.disabled = !((t && t.ready) || pendingLoad(c) || (A.wanted && c && !t)); b.title = A.wanted ? "Loads " + A.wanted.file.replace(/\.gguf$/i, "") + " first" : ""; }
+  }
+  // ---- messages typed while an answer is being written: queued, sent (as one) when it ends, or "Send now"
+  function queueMsg(text) {
+    const c = curChat(); text = (text || "").trim(); if (!c || !text) return;
+    (A.queued[c.id] = A.queued[c.id] || []).push({ id: uid() + uid(), text, state: "" });
+    renderQueue();
+  }
+  function renderQueue() {
+    const el = $("#queue-list"); if (!el) return;
+    const c = curChat(), q = (c && A.queued[c.id]) || [];
+    el.classList.toggle("hide", !q.length);
+    setHTML(el, raw(!q.length ? "" : '<div class="queue-head"><b>' + (q.length === 1 ? "1 message" : q.length + " messages") + ' queued</b><span class="faint">' +
+      (q.length > 1 ? "they go out together when the answer ends" : "it goes out when the answer ends") + "</span></div>" +
+      q.map((x) => '<div class="queued' + (x.state ? " " + x.state : "") + '"><span class="qtext">' + esc(x.text) + "</span>" +
+        (x.state === "sending" ? '<span class="qstate faint small"><span class="spin small"></span> The AI reads it at its next step</span>' :
+          '<button type="button" class="btn small primary" data-ai="q-now" data-id="' + esc(x.id) + '" title="Give it to the AI now instead of waiting for the answer to end">Send now</button>' +
+          '<button type="button" class="btn small" data-ai="q-edit" data-id="' + esc(x.id) + '" title="Put it back in the message box">Edit</button>') +
+        '<button type="button" class="x" data-ai="q-rm" data-id="' + esc(x.id) + '" aria-label="Remove this queued message" title="Remove">×</button></div>').join("")));
+  }
+  function takeQueued(c, id) {
+    const q = (c && A.queued[c.id]) || [], k = q.findIndex((x) => x.id === id);
+    const x = k >= 0 ? q.splice(k, 1)[0] : null;
+    if (!q.length && c) delete A.queued[c.id];
+    renderQueue();
+    return x;
+  }
+  // queued messages back into the message box (after Stop, or a model that isn't ready), so nothing is lost
+  function unqueue(c) {
+    const q = c && A.queued[c.id]; if (!q || !q.length) return;
+    delete A.queued[c.id]; renderQueue();
+    const ta = $("#prompt"); if (!ta || c !== curChat()) return;
+    ta.value = [ta.value.trim(), ...q.map((x) => x.text)].filter(Boolean).join("\n\n");
+    ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 240) + "px"; ta.focus();
+  }
+  function flushQueue(c) {
+    const q = c && A.queued[c.id];
+    if (!q || !q.length || A.stream || A.loadingModel || c !== curChat()) return false;
+    const t = findTarget(c.target);
+    if (!(t && t.ready) && !pendingLoad(c) && !A.wanted) { unqueue(c); toast("The model isn't ready, so your queued message is back in the box."); return true; }
+    delete A.queued[c.id]; renderQueue();
+    send(q.map((x) => x.text).join("\n\n"));
+    return true;
+  }
+  // After an answer: what was queued goes out now, else autofix may run its code. Stop puts the queue back in the box.
+  function afterTurn(c, msg, st) {
+    syncBack(c);
+    const cur = curChat();
+    if (st.ctrl.signal.aborted && !st.sendNow) { if (cur === c) unqueue(c); return; }
+    if (!flushQueue(cur)) autoRun(c, msg);
+  }
+  // Send now: with skills the AI reads it before its next step (yardcode's inject); a plain answer can't take
+  // more in, so it stops and the message goes out at once.
+  async function sendNow(id) {
+    const c = curChat(), x = c && (A.queued[c.id] || []).find((k) => k.id === id); if (!x || x.state) return;
+    const st = A.stream;
+    if (!st) { takeQueued(c, id); send(x.text); return; }
+    if (st.agent && st.chat === c.id) {
+      x.state = "sending"; renderQueue();
+      try { const r = await postJSON("/api/ai/agent/inject", { chat: c.id, id: x.id, text: x.text }); if (r.ok) return; } catch (e) { /* stop and send instead */ }
+      x.state = ""; renderQueue();
+    }
+    if (A.stream !== st) { flushQueue(c); return; }   // that answer ended meanwhile
+    if (st.chat !== c.id) toast("Stopped the answer in the other chat to send this one.");
+    st.sendNow = true; stopStream();
+  }
+  function editQueued(id) {
+    const c = curChat(), x = takeQueued(c, id), ta = $("#prompt"); if (!x || !ta) return;
+    ta.value = [ta.value.trim(), x.text].filter(Boolean).join("\n\n");
+    ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 240) + "px"; ta.focus();
   }
   // Before asking again, stop an answer the dashboard may still be writing for a page that lost it.
   function stopLost(c) {
@@ -1433,6 +1550,7 @@
   function speechText(src) {
     return String(src || "")
       .replace(/<think>[\s\S]*?(<\/think>|$)/g, " ")
+      .replace(/<tool_call>[\s\S]*?(<\/tool_call>|$)/g, " ")
       .replace(/```[\s\S]*?(```|$)/g, " (code) ")
       .replace(/<file\b[\s\S]*?(<\/file>|$)/g, " (a file) ")
       .replace(/!\[[^\]]*\]\([^)]*\)?/g, " ")
@@ -1686,7 +1804,7 @@
         } catch (e) {
           if (e.name === "AbortError" || (e.kind && e.kind !== "stall")) throw e;
           why = (e && e.message) || "network error";
-        } finally { try { reader.cancel(); } catch (e) { /* already closed */ } }
+        } finally { try { reader.cancel().catch(() => {}); } catch (e) { /* already closed */ } }   // (rejects after Stop)
       } else if (r) why = "HTTP " + r.status;
       // lost it: try again (the same POST is safe, the server attaches to the answer it already has)
       tries++;
@@ -1723,13 +1841,13 @@
   // How an error starts when the model can't be reached: a plain chat's words, then yardcode's (CUT_OFF in agentapi.py)
   const CUT_OFF = ["Couldn't reach the model", "Can't reach the model API", "The model API stopped answering", "The connection to the model broke"];
   const msgHTML = (m, i, last) => {
-    if (m.role === "user") return '<div class="msg user"><div class="bubble">' + esc(m.content || "").replace(/\n/g, "<br>") + webChips(m) + (m.files && m.files.length ? '<div class="att-chips">' + m.files.map((f, k) =>
+    if (m.role === "user") return '<div class="msg user"><div class="bubble">' + (m.sentNow ? '<div class="sent-now">Sent while the AI was working</div>' : "") + esc(m.content || "").replace(/\n/g, "<br>") + webChips(m) + (m.files && m.files.length ? '<div class="att-chips">' + m.files.map((f, k) =>
       '<button class="att" data-ai="att-dl" data-mi="' + i + '" data-fi="' + k + '" title="Download"><svg class="icon"><use href="#i-file"/></svg><span>' + esc(f.name) + '</span><span class="dim">' + fmt.bytes(f.size) + "</span></button>").join("") + "</div>" : "") + "</div></div>";
     const body = m.error ? (m.content ? md(m.content, i, false) : "") + '<div class="err">' + esc(m.error) + "</div>" +
         (CUT_OFF.some((w) => m.error.startsWith(w)) ? '<button class="btn small primary" data-model-check="' + esc((curChat() || {}).target || "split") + '">Find out why</button> ' : "") +
         (m.lost && last ? '<button class="btn small primary" data-ai="resume" title="Pick up the answer the dashboard may still be writing">Resume the answer</button> ' : "") +
         (m.cut && m.content && last ? '<button class="btn small primary" data-ai="continue" title="Ask the model to carry on from where it stopped">Continue</button> ' : "") + '<button class="btn small" data-ai="retry">' + (m.cut && m.content ? "Start the answer again" : "Try again") + "</button>"
-      : (m.content || m.thinking ? md((m.thinking ? "<think>" + m.thinking + "</think>" : "") + m.content, i, !!m.pending) + (m.pending ? connNote(m) : "") + (m.cutNote ? '<div class="faint small">(cut off here; continued below)</div>' : "") : m.pending ? waitHTML(m) : m.notes && m.notes.length ? "" : '<span class="typing"><i></i><i></i><i></i></span>');
+      : (m.content || m.thinking ? md((m.thinking ? "<think>" + m.thinking + "</think>" : "") + m.content, i, !!m.pending) + (m.pending ? connNote(m) : "") + (m.cutNote ? '<div class="faint small">(cut off here; continued below)</div>' : "") : m.pending ? waitHTML(m) : (m.notes && m.notes.length) || (m.tools && m.tools.length) ? "" : '<span class="faint small">(no answer)</span>');
     const meta = m.meta ? '<div class="meta">' + esc(m.meta) + "</div>" : "";
     const tools = !m.pending && !m.error && m.content ? '<div class="tools"><button data-ai="copy-msg" data-i="' + i + '">Copy</button>' +
       (canSpeak() ? '<button data-ai="read-msg" data-i="' + i + '">' + (TTS.msg === m ? "■ Stop reading" : "🔊 Read aloud") + "</button>" : "") + (last ? '<button data-ai="regen">Regenerate</button>' : "") + "</div>" : "";
@@ -1799,7 +1917,12 @@
       mine = { role: "user", content: text || (hasImages ? "Please transcribe the visible text in the attached image(s), preserving line breaks and marking anything unclear." : ""), files: A.attach.length ? A.attach.slice() : undefined };
     }
     const hasImageAttachment = !!(mine && (mine.files || []).some((f) => f.kind === "image"));
-    const wantsSkills = !!(mine && text && (c.skills_auto !== false || (c.plugins || []).length));
+    const skillsOn = !!(c.skills_auto !== false || (c.plugins || []).length);
+    const wantsSkills = !!(mine && text && skillsOn);
+    // Regenerate / Try again: the same way as a new message, or a chat with skills gets an answer without tools
+    // (the model then writes its tool calls as text)
+    const again = regen ? [...c.messages].reverse().find((m) => m.role === "user") : null;
+    if (again && skillsOn && (again.content || "").trim() && !(again.files || []).some((f) => f.kind === "image")) { A.noSearchNext = false; return sendAgent(c, again, again.content, t, true); }
     const noSearch = A.noSearchNext || searchOff(); A.noSearchNext = false;   // ("/nosearch …", or web search off: the server enforces it too)
     if (mine && noSearch) mine.noSearch = true;
     if (wantsSkills && !hasImageAttachment) return sendAgent(c, mine, text, t);
@@ -1842,8 +1965,8 @@
   }
   // One plain answer: a new one (topts.body) or one picked up again (topts.seq, no body).
   async function chatTurn(c, msg, t, topts) {
-    const ctrl = new AbortController();
-    A.stream = { ctrl, chat: c.id, sid: topts.id, queuedAt: 0 }; msg.pending = true; msg.error = ""; msg.lost = null; msg.t0 = msg.t0 || Date.now();
+    const ctrl = new AbortController(), st = { ctrl, chat: c.id, sid: topts.id, queuedAt: 0 };
+    A.stream = st; msg.pending = true; msg.error = ""; msg.lost = null; msg.t0 = msg.t0 || Date.now();
     paintSend(); paintLast();
     const queue = await queueWait(c, topts.body ? t : null);   // a picked-up answer is already on the model
     const waitTimer = setInterval(() => { if (!msg.content && !msg.thinking && A.cur === c.id) tickWait(msg); }, 1000);
@@ -1887,7 +2010,7 @@
       A.stream = null;
       paintSend();
       saveChats(); paintLast(); refreshChat(); refreshLoaded();
-      if (!msg.lost) setTimeout(() => { syncBack(c); autoRun(c, msg); }, 50);
+      if (!msg.lost) setTimeout(() => afterTurn(c, msg, st), 50);
     }
   }
 
@@ -2542,6 +2665,9 @@
       saveBlob(makeZip(pf.files.map((f) => ({ path: f.path, text: f.content })).concat(pf.folders.map((p) => ({ path: p, dir: true })))), zipName(pf));
     } else if (a === "attach") { const inp = $("#attach-input"); if (inp) inp.click(); }
     else if (a === "att-rm") { A.attach.splice(+el.dataset.i, 1); renderAttach(); }
+    else if (a === "q-now") sendNow(el.dataset.id);
+    else if (a === "q-edit") editQueued(el.dataset.id);
+    else if (a === "q-rm") takeQueued(c, el.dataset.id);
     else if (a === "att-dl" && c) {
       const f = (c.messages[+el.dataset.mi].files || [])[+el.dataset.fi];
       if (f && f.dataUrl) { const a = document.createElement("a"); a.href = f.dataUrl; a.download = baseName(f.name); a.click(); }
@@ -2648,6 +2774,7 @@
     const ta = $("#prompt"), text = ta.value; ta.value = ""; ta.style.height = "auto";
     const mm = $("#slash-menu"); if (mm) mm.remove();
     if (/^\/[a-z?]*(\s|$)/i.test(text.trim()) && !/^\/\//.test(text.trim())) { slash(text.trim()); return; }
+    if (A.stream) { queueMsg(text.replace(/^\/\//, "/")); return; }   // (it used to be dropped)
     send(text.replace(/^\/\//, "/"));
   });
   document.addEventListener("input", (e) => { if (e.target.id === "prompt") slashMenu(); });
@@ -2660,6 +2787,10 @@
       if (e.key === "Escape") { sm.remove(); return; }
     }
     if (e.target.id === "prompt" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); }
+    else if (e.target.id === "prompt" && e.key === "ArrowUp" && !e.target.value) {   // an empty box: edit the last queued message
+      const c = curChat(), q = c && A.queued[c.id], x = q && [...q].reverse().find((k) => !k.state);
+      if (x) { e.preventDefault(); editQueued(x.id); }
+    }
     if (e.target.id === "s-q" && e.key === "Enter") { A.search.q = e.target.value; A.search.results = null; runSearch(); }
     if (e.key === "Escape" && $("#confirmm").classList.contains("on")) $("#confirmcancel").click();
     else if (e.key === "Escape" && A.stream && S.view === "ai" && A.tab === "chat") stopStream();

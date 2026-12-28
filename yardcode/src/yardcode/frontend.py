@@ -71,6 +71,9 @@ class Frontend:
         """The agent ended the answer itself: reason is steps (the step limit) or loop (it kept repeating the same calls)."""
         self.warn(text)
 
+    def injected(self, mid, text):
+        """A message the user sent while the agent worked has gone into the conversation (Agent.add_message)."""
+
     def error(self, text):
         pass
 
