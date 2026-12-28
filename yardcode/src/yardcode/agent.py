@@ -3,6 +3,7 @@
 It handles native tool calls and the text fallback, permission rules and hooks, interruption, automatic context
 compression, and sub-agents (the Task tool).
 """
+import collections
 import json
 import os
 import platform
@@ -94,6 +95,7 @@ class Agent:
         self.ctx.depth = depth
         self.stop = threading.Event()
         self.ctx.abort = self.stop
+        self.inbox = collections.deque()   # (id, text) the user sent while an answer was being written
         self.ctx.checkpoint = self.session.checkpoint_file if depth == 0 else None
         self.perms = perms or Permissions(settings, self.ctx, interactive=self.fe.interactive)
         self.depth = depth
@@ -255,6 +257,22 @@ class Agent:
         self.stop.set()
         self.client.abort()
 
+    def add_message(self, text, mid=""):
+        """From another thread: a message the user sent while this answer is being written. The model reads it
+        before its next step; one that arrives after the answer ended is dropped when the next one starts."""
+        if (text or "").strip():
+            self.inbox.append((mid, text))
+
+    def _take_messages(self):
+        """Put the messages sent during this answer into the conversation. True if there were any."""
+        took = False
+        while self.inbox:
+            mid, text = self.inbox.popleft()
+            self.session.add({"role": "user", "content": "[The user sent this while you were working. Take it into account from here on.]\n\n" + text})
+            self.fe.injected(mid, text)
+            took = True
+        return took
+
     def run(self, text, extra_context=None):
         """Handle one user message to completion. Returns the final answer text."""
         self.stop.clear()
@@ -262,6 +280,7 @@ class Agent:
         self.turns_in_run = 0
         self.todo_streak = 0
         self.guard.reset()
+        self.inbox.clear()   # (sent during the last answer, after it ended: the page sends those again)
         if not self.music_on and MUSIC_WORDS.search(text or ""):
             self.music_on = True
         if self.depth == 0:
@@ -323,6 +342,8 @@ class Agent:
             if self.turns_in_run > self.max_turns:
                 self.fe.stopped("steps", "Stopped after %d steps, the limit for one answer. Say \"continue\" to let it carry on." % self.max_turns)
                 return final
+            if self.depth == 0:
+                self._take_messages()
             self.maybe_compact()
             try:
                 comp = self._complete()
@@ -380,6 +401,8 @@ class Agent:
             if not calls:
                 if not content.strip() and comp.finish == "length":
                     self.fe.warn("The model ran out of room before answering (context full or max reply length reached).")
+                if self.depth == 0 and self.inbox and not self.stop.is_set():
+                    continue    # the user said more while it answered: read that too, in this same answer
                 return final
             # Small models can get stuck rewriting their task list instead of working: count the turns
             # that did nothing else, so _exec refuses TodoWrite on the third one.

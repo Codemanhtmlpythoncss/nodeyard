@@ -10,8 +10,11 @@ Out (one JSON object per line):
   ask {id, questions}                                 -> wait for ask_reply
   plan {id, plan}                                     -> wait for plan_reply
   todos {items}  usage {prompt, completion, tok_s, context}  info/warn/error {text}  compacting/compacted  mode {mode}  done {text}
+  injected {id, text}   (an inject message went into the conversation)
 In:
   {"type": "user", "text": "..."}          {"type": "interrupt"}              {"type": "quit"}
+  {"type": "inject", "id": "...", "text": "..."}   a message sent while an answer is being written: the model reads it
+                                                   before its next step (dropped if the answer ends first: send it again)
   {"type": "permission_reply", "id": "...", "decision": "allow|deny", "scope": "once|session|project", "feedback": ""}
   {"type": "ask_reply", "id": "...", "answers": {...}}      {"type": "plan_reply", "id": "...", "decision": "auto|ask|no"}
   {"type": "command", "name": "compact|clear|mode|max_tokens|model", "arg": "..."}
@@ -179,6 +182,9 @@ class JsonFrontend(Frontend):
     def stopped(self, reason, text):
         self.emit({"type": "warn", "text": text, "stop": reason})   # (a warn, so older pages still show it)
 
+    def injected(self, mid, text):
+        self.emit({"type": "injected", "id": mid, "text": text})
+
     def error(self, text):
         self.emit({"type": "error", "text": text})
 
@@ -242,6 +248,8 @@ def serve(app, window, remote=None):
             t = msg.get("type")
             if t == "interrupt":
                 ag.interrupt()
+            elif t == "inject":
+                (fe.agent or ag).add_message(str(msg.get("text", "")), str(msg.get("id", "")))
             elif t in ("permission_reply", "ask_reply", "plan_reply", "remote_result"):
                 fe.reply(msg)
             else:

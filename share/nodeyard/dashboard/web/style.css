@@ -1508,3 +1508,17 @@ html:not([data-experience="beginner"]) .xp-beginner { display: none !important; 
   .shell.devs-on { grid-template-columns: 236px minmax(0, 1fr); }
   .shell.devs-on .devices { position: fixed; z-index: 45; top: 64px; right: 10px; bottom: 10px; width: 340px; height: auto; border: 1px solid var(--line2); border-radius: 14px; background: var(--bg2); box-shadow: var(--shadow); }
 }
+/* messages typed while an answer is being written: queued above the box, with Send now */
+.queue-list { display: flex; flex-direction: column; gap: 6px; padding: 10px 16px 0; border-top: 1px solid var(--line); max-height: 34vh; overflow-y: auto; overscroll-behavior: contain; }
+.queue-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 12px; color: var(--muted); }
+.queue-head b { color: var(--text); font-weight: 600; }
+.queued { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border: 1px dashed var(--line2); border-radius: 12px; background: var(--panel2); font-size: 13px; }
+.queued .qtext { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.queued .btn.small { flex: none; }
+.queued .qstate { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.queued.sending { border-style: solid; border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.queued .x { flex: none; border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 8px; }
+.queued .x:hover { color: var(--bad); } .queued .x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg.user .sent-now { margin-bottom: 4px; font-size: 11px; opacity: .8; }
+.agent-note.tooltext code { font-size: 11.5px; }
+@media (max-width: 640px) { .queued { flex-wrap: wrap; } .queued .qtext { flex-basis: 100%; } }

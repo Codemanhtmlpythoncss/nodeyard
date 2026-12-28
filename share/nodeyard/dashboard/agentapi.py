@@ -464,6 +464,21 @@ class Agents:
                  "scope": "session" if body.get("scope") == "session" else "once", "feedback": str(body.get("feedback") or "")[:300]})
         h._json({"ok": True})
 
+    def inject(self, h, body):
+        """Send now: a message for the answer being written. The model reads it before its next step and the page
+        sees an injected event; if the answer ends first, the page sends it as the next message."""
+        cid, text = str(body.get("chat") or "")[:64], str(body.get("text") or "")
+        if not text.strip() or len(text) > 200000:
+            return h._json({"ok": False, "error": "Send between 1 and 200,000 characters."}, 400)
+        pr = self.procs.get(cid)
+        if pr is None or pr.owner != (h._token() or "local") or not pr.alive or not pr.busy:
+            return h._json({"ok": False, "error": "The AI isn't answering in this chat right now.", "idle": True}, 409)
+        try:
+            pr.send({"type": "inject", "id": str(body.get("id") or "")[:64], "text": text})
+        except AgentError as e:
+            return h._json({"ok": False, "error": str(e)}, 502)
+        h._json({"ok": True})
+
     def stop(self, h, body):
         cid = str(body.get("chat") or "")[:64]
         owner = h._token() or "local"
@@ -503,6 +518,7 @@ class DemoProc:
         self.started = False
         self.waiters = {}
         self.stopped = False
+        self.inbox = queue.Queue()     # inject messages (Send now)
 
     @property
     def alive(self):
@@ -520,6 +536,8 @@ class DemoProc:
             w = self.waiters.get(obj.get("id"))
             if w:
                 w.put(obj)
+        elif t == "inject":
+            self.inbox.put(obj)
 
     def emit(self, **ev):
         self.q.put(ev)
@@ -532,6 +550,8 @@ class DemoProc:
             return
         if "loop" in text.lower():
             return self._loop_demo()
+        if "slow" in text.lower():
+            return self._slow_demo(text)
         if "web" in plugins_in(self.signature):
             e(type="text", delta="I'll look that up. ")
             e(type="text_end")
@@ -584,6 +604,33 @@ class DemoProc:
         e(type="done", text="")
 
 
+    def _slow_demo(self, text):
+        """A few slow steps, so a message can be queued or sent now while it works (what yardcode's Agent.add_message does)."""
+        e = self.emit
+        while not self.inbox.empty():
+            self.inbox.get_nowait()
+        e(type="text", delta="I'll check a few pages first.")
+        e(type="text_end")
+        heard = []
+        for n in range(4):
+            while not self.inbox.empty():
+                m = self.inbox.get_nowait()
+                heard.append(m.get("text", ""))
+                e(type="injected", id=m.get("id", ""), text=m.get("text", ""))
+                e(type="text", delta="Got it, I'll take that into account.")
+                e(type="text_end")
+            cid = "slow%d" % n
+            e(type="tool_use", id=cid, name="WebFetch", summary="WebFetch(example.com/page%d)" % (n + 1), input={}, depth=0)
+            time.sleep(1.5)
+            if self.stopped:
+                return
+            e(type="tool_result", id=cid, name="WebFetch", ok=True, summary="2 KB (demo)", text="demo page", preview=[], diff=None, depth=0)
+        e(type="text", delta="Done. " + ("You also said: " + "; ".join(heard) if heard else "Nothing else came in while I worked."))
+        e(type="text_end")
+        e(type="usage", prompt=900, completion=60, tok_s=10.0, seconds=6.0, context={"used": 960, "window": 8192, "pct": 12}, read=900, cached=0)
+        e(type="done", text="demo")
+
+
 def plugins_in(signature):
     return signature.split("|")[0].split(",")
 
@@ -607,5 +654,6 @@ def register(ctx, args):
             h._json({"ok": False, "error": str(e)}, e.code)
     ctx.get_routes["/api/ai/permissions"] = lambda h, q: permissions(h, None)
     ctx.post_routes["/api/ai/permissions"] = permissions
-    ctx.post_routes.update({"/api/ai/run-code": ag.run_code, "/api/ai/agent": ag.run, "/api/ai/agent/reply": ag.reply, "/api/ai/agent/stop": ag.stop, "/api/ai/agent/reset": ag.reset})
+    ctx.post_routes.update({"/api/ai/run-code": ag.run_code, "/api/ai/agent": ag.run, "/api/ai/agent/reply": ag.reply, "/api/ai/agent/inject": ag.inject, "/api/ai/agent/stop": ag.stop, "/api/ai/agent/reset": ag.reset})
     ctx.post_limits["/api/ai/agent"] = 400000
+    ctx.post_limits["/api/ai/agent/inject"] = 400000
