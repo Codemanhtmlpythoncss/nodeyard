@@ -56,6 +56,34 @@ def snippet(new_text, line_no, around=3):
     return numbered(lines[a:b], a + 1)
 
 
+# Where a name gets made: "var x", "function x", "def x", "class X", or "x = ..." / "ui.x = ..." starting a statement.
+DEFINES = re.compile(r"\b(?:var|let|const|function\*?|class|def)\s+([A-Za-z_$][\w$]*)"
+                     r"|(?:^|[;{])[ \t]*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)[ \t]*=(?![=>])", re.M)
+
+
+def _defined(text):
+    return {a or b for a, b in DEFINES.findall(text)}
+
+
+def left_behind(before, after):
+    """A note when a change took out every place a name is made but the file still uses it (a removed button whose
+    click handler stayed, say: the code breaks there). "" when there's nothing to say."""
+    gone = sorted(n for n in _defined(before) - _defined(after) if len(n) >= 3)
+    found = []
+    for name in gone:
+        uses = sorted({after.count("\n", 0, m.start()) + 1 for m in re.finditer(r"(?<![\w$.])%s(?![\w$])" % re.escape(name), after)})
+        if uses:
+            found.append("%s (line%s %s%s)" % (name, "" if len(uses) == 1 else "s", ", ".join(map(str, uses[:3])), " ..." if len(uses) > 3 else ""))
+    if not found:
+        return ""
+    if len(found) == 1:
+        name, where = found[0].split(" ", 1)
+        what = "where %s is set, but the file still uses it %s" % (name, where)
+    else:
+        what = "where these are set, but the file still uses them: " + "; ".join(found[:3])
+    return "\n[Check: this change took out %s. Fix or remove those uses too (skip this if you are moving it).]" % what
+
+
 def apply_edit(text, old, new, replace_all=False):
     """(new text, number of replacements). Raises ToolError with a helpful message when OLD isn't found once."""
     if old == new:
@@ -122,8 +150,8 @@ class Read(Tool):
     def run(self, args, ctx):
         raw = args.get("path", args.get("file_path"))
         path = ctx.resolve(need({"path": raw}, "path"))
-        if os.path.isdir(path):
-            raise ToolError("%s is a directory. Use LS to list it." % util.shorten_path(path, ctx.cwd))
+        if os.path.isdir(path):         # what the model meant: see what's in it
+            return LS().run({"path": raw}, ctx)
         if not os.path.exists(path):
             sim = similar_paths(path)
             raise ToolError("No such file: %s.%s" % (util.shorten_path(path, ctx.cwd), (" Did you mean: " + ", ".join(sim)) if sim else ""))
@@ -148,6 +176,11 @@ class Read(Tool):
         limit = max(1, min(limit, 4000))
         if total == 0:
             return Result("(the file is empty)", summary="Read 0 lines")
+        if offset == 1 and limit >= total and not big and ctx.pasted.get(path) == ctx.read_state[path]:
+            # The whole file is the code the user pasted: reading it again would only fill the context twice.
+            return Result("[%s is the code from the user's message, exactly as pasted (%d lines), so you have it already. Change it with "
+                          "Edit, copying old_string from the message. To see part of it with line numbers, Read with offset and limit.]"
+                          % (os.path.basename(path), total), summary="Pasted code (%d lines, already in the message)" % total)
         chunk = lines[offset - 1:offset - 1 + limit]
         chunk = [l if len(l) <= 2000 else l[:2000] + " ...[line cut]" for l in chunk]
         text = numbered(chunk, offset)
@@ -263,8 +296,9 @@ class Edit(Tool):
         first = new_text.replace("\r\n", "\n").find(need(args, "new_string").replace("\r\n", "\n")[:200]) if args.get("new_string") else 0
         line_no = new_text[:max(0, first)].count("\n") + 1
         lines, adds, dels = diff_lines(old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n"), ctx)
-        return Result("Edited %s (%d replacement%s). Now around line %d:\n%s" % (util.shorten_path(path, ctx.cwd), n, "" if n == 1 else "s", line_no,
-                                                                               snippet(new_text.replace("\r\n", "\n"), line_no)),
+        return Result("Edited %s (%d replacement%s). Now around line %d:\n%s%s" % (util.shorten_path(path, ctx.cwd), n, "" if n == 1 else "s", line_no,
+                                                                                 snippet(new_text.replace("\r\n", "\n"), line_no),
+                                                                                 left_behind(old_text, new_text)),
                       summary="Updated %s with %d addition%s and %d removal%s" % (util.shorten_path(path, ctx.cwd), adds, "" if adds == 1 else "s", dels, "" if dels == 1 else "s"),
                       diff=(lines, adds, dels))
 
@@ -316,7 +350,7 @@ class MultiEdit(Edit):
         util.atomic_write(path, new_text)
         ctx.read_state[path] = os.path.getmtime(path)
         lines, adds, dels = diff_lines(old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n"), ctx)
-        return Result("Edited %s with %d replacement%s." % (util.shorten_path(path, ctx.cwd), n, "" if n == 1 else "s"),
+        return Result("Edited %s with %d replacement%s.%s" % (util.shorten_path(path, ctx.cwd), n, "" if n == 1 else "s", left_behind(old_text, new_text)),
                       summary="Updated %s with %d addition%s and %d removal%s" % (util.shorten_path(path, ctx.cwd), adds, "" if adds == 1 else "s", dels, "" if dels == 1 else "s"),
                       diff=(lines, adds, dels))
 

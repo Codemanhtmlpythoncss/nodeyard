@@ -80,6 +80,39 @@ class WorkFolderTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(d)), ["pasted-1.js", "worst fish.js"])
         self.assertEqual(agentapi.save_pasted(d, '<file path="a.js">\n(not kept by the browser: attach it again)\n</file>'), [])
 
+    def test_code_pasted_without_fences_is_saved(self):
+        d = tempfile.mkdtemp()
+        code = "/*\n * Thing: does stuff.\n */\n(function () {\n  'use strict';\n" + "".join(
+            "  const v%d = document.querySelector('#a%d');\n  if (v%d) { v%d.remove(); }\n" % (i, i, i, i) for i in range(20)) + "})();"
+        text = "edit this js file to drop the warning : " + code + "\n\nthanks!"
+        self.assertEqual(agentapi.save_pasted(d, text), ["pasted-1.js"])
+        with open(os.path.join(d, "pasted-1.js")) as f:
+            self.assertEqual(f.read(), code + "\n")
+        flat = "\n".join(l.strip() for l in code.split("\n"))        # (pasted with the indentation lost)
+        self.assertEqual(agentapi.split_pasted_code("fix this:\n" + flat), (flat, ""))
+
+    def test_prose_and_logs_are_not_taken_for_code(self):
+        essay = "\n".join("This is sentence number %d of a long story about a dog who liked walks." % i for i in range(40))
+        log = "\n".join("2026-12-29 10:%02d:00 INFO request served in %d ms from node debian-1" % (i, i * 3) for i in range(40))
+        for text in (essay, "what does this log mean?\n" + log, "short: x = 1;"):
+            self.assertIsNone(agentapi.split_pasted_code(text), text[:40])
+        self.assertEqual(agentapi.save_pasted(tempfile.mkdtemp(), essay), [])
+
+    def test_the_file_type_of_unfenced_code(self):
+        py = "import os\n\n" + "".join("def f%d(x):\n    return x + %d\n\n" % (i, i) for i in range(15))
+        self.assertEqual(agentapi._guess_ext("please fix:\n" + py, py), "py")
+        self.assertEqual(agentapi._guess_ext("fix my python code:\nx = 1", "x = 1"), "py")
+        self.assertEqual(agentapi._guess_ext("here\nconst a = () => 1;", "const a = () => 1;"), "js")
+        self.assertEqual(agentapi._guess_ext("hm\n<?php echo 1;", "<?php echo 1;"), "php")
+
+    def test_the_note_about_saved_paste(self):
+        one = agentapi.paste_note(["pasted-1.js"])
+        self.assertIn("That code is in your work folder as pasted-1.js", one)
+        self.assertIn("counts as read", one)
+        two = agentapi.paste_note(["pasted-1.js", "a.py"])
+        self.assertIn("Those files are in your work folder as pasted-1.js, a.py", two)
+        self.assertIn("count as read: change them", two)
+
     def test_download_only_your_own_files_inside_the_folder(self):
         ag = agents()
         d = ag.work_dir("me", "c1")

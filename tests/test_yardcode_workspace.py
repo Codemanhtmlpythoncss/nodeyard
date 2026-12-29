@@ -16,7 +16,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "yardcode" / "src"))
 
-from yardcode import agent, perms                        # noqa: E402
+from yardcode import agent, perms, serve                 # noqa: E402
 from yardcode.client import Completion                   # noqa: E402
 from yardcode.loopguard import LoopGuard                 # noqa: E402
 from yardcode.tools.base import Context, ToolError       # noqa: E402
@@ -65,6 +65,46 @@ class PathTests(unittest.TestCase):
         Edit().run({"path": "app.js", "old_string": "1", "new_string": "2"}, self.ctx)
         with open(os.path.join(self.ws, "app.js")) as f:
             self.assertEqual(f.read(), "let n = 2\n")
+
+    def test_reading_a_folder_lists_it(self):
+        Write().run({"path": "a.txt", "content": "a"}, self.ctx)
+        r = Read().run({"path": "."}, self.ctx)
+        self.assertFalse(r.error)
+        self.assertIn("- a.txt", r.text)
+
+    def test_pasted_files_count_as_read(self):
+        code = "".join("let v%d = %d;\n" % (i, i) for i in range(40))
+        with open(os.path.join(self.ws, "pasted-1.js"), "w") as f:
+            f.write(code)
+        serve.mark_seen(self.ctx, ["pasted-1.js", "../../etc/passwd", "nope.js", 5, ""])
+        self.assertEqual(list(self.ctx.pasted), [os.path.join(self.ws, "pasted-1.js")])
+        whole = Read().run({"path": "pasted-1.js", "limit": 2000}, self.ctx)     # the whole file: it's in the message already
+        self.assertIn("exactly as pasted (40 lines)", whole.text)
+        self.assertNotIn("v39", whole.text)
+        part = Read().run({"path": "pasted-1.js", "offset": 3, "limit": 2}, self.ctx)
+        self.assertIn("let v2 = 2;", part.text)
+        Edit().run({"path": "pasted-1.js", "old_string": "let v5 = 5;", "new_string": "let v5 = 50;"}, self.ctx)
+        self.assertIn("v5 = 50", Read().run({"path": "pasted-1.js"}, self.ctx).text)    # changed: a normal read again
+
+    def test_edit_notes_a_name_it_left_behind(self):
+        Write().run({"path": "ui.js", "content": "ui.again = el('button');\nui.side = el('select');\nui.again.onclick = go;\nrun(ui.side);\n"}, self.ctx)
+        Read().run({"path": "ui.js"}, self.ctx)
+        r = Edit().run({"path": "ui.js", "old_string": "ui.again = el('button');\n", "new_string": ""}, self.ctx)
+        self.assertIn("[Check: this change took out where ui.again is set, but the file still uses it (line 2).", r.text)
+        r = Edit().run({"path": "ui.js", "old_string": "ui.again.onclick = go;\n", "new_string": ""}, self.ctx)
+        self.assertNotIn("[Check", r.text)
+        r = Edit().run({"path": "ui.js", "old_string": "ui.side = el('select');", "new_string": "ui.side = el('div');"}, self.ctx)
+        self.assertNotIn("[Check", r.text)     # still set: nothing to say
+
+    def test_seen_needs_a_work_folder(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "a.js"), "w") as f:
+            f.write("x")
+        c = Context(Settings(), cwd=d)
+        serve.mark_seen(c, ["a.js"])
+        self.assertEqual(c.read_state, {})
+        serve.mark_seen(self.ctx, "pasted-1.js")       # not a list: ignored
+        self.assertEqual(self.ctx.read_state, {})
 
     def test_size_limits(self):
         with self.assertRaises(ToolError):
@@ -193,8 +233,11 @@ class Chat:
         while json.loads(self.lines.get(timeout=30)).get("type") != "ready":
             pass
 
-    def say(self, text):
-        self.p.stdin.write(json.dumps({"type": "user", "text": text}) + "\n")
+    def say(self, text, seen=None):
+        msg = {"type": "user", "text": text}
+        if seen is not None:
+            msg["seen"] = seen
+        self.p.stdin.write(json.dumps(msg) + "\n")
         self.p.stdin.flush()
         events = []
         while True:
@@ -300,6 +343,56 @@ class ServeTests(unittest.TestCase):
         self.assertFalse([e for e in events if e.get("stop")], events)
         self.assertIn("Stop using tools now", Model.seen[-1]["messages"][-1]["content"])
         self.assertEqual(events[-1].get("text"), "The code already returns 0 for [].")
+
+    def test_pasted_code_is_edited_without_reading_it_again(self):
+        code = "".join("const n%d = %d;\n" % (i, i) for i in range(60))
+        chat = Chat([{"Read": {"path": "pasted-1.js"}}, {"Edit": {"path": "pasted-1.js", "old_string": "const n7 = 7;", "new_string": "const n7 = 70;"}},
+                     "Changed n7 to 70."])
+        try:
+            os.makedirs(chat.ws, exist_ok=True)
+            with open(os.path.join(chat.ws, "pasted-1.js"), "w") as f:
+                f.write(code)
+            events = chat.say("change n7 to 70:\n" + code, seen=["pasted-1.js"])
+        finally:
+            chat.close()
+        results = [e for e in events if e.get("type") == "tool_result"]
+        self.assertEqual([(r["name"], r["ok"]) for r in results], [("Read", True), ("Edit", True)])
+        self.assertIn("already", results[0]["text"])
+        self.assertLess(len(results[0]["text"]), 400)
+        with open(os.path.join(chat.ws, "pasted-1.js")) as f:
+            self.assertIn("const n7 = 70;", f.read())
+
+    def test_pasted_code_moves_out_when_the_chat_gets_too_big(self):
+        code = "".join("const value%d = compute(%d, 'some words to make the line longer');\n" % (i, i) for i in range(400))
+        chat = Chat([{"Read": {"path": "pasted-1.js", "limit": 2000}}, "ok"], extra=["--context", "8000"])
+        try:
+            os.makedirs(chat.ws, exist_ok=True)
+            with open(os.path.join(chat.ws, "pasted-1.js"), "w") as f:
+                f.write(code)
+            events = chat.say("tidy this up:\n" + code, seen=["pasted-1.js"])
+        finally:
+            chat.close()
+        sent = Model.seen[0]["messages"][-1]["content"]
+        self.assertNotIn("value399", sent)
+        self.assertIn("tidy this up:", sent)
+        self.assertIn("(400 lines) is in your work folder as pasted-1.js", sent)
+        self.assertTrue([e for e in events if e.get("type") == "info" and "Took the pasted code out" in e.get("text", "")], events)
+        read = [e for e in events if e.get("type") == "tool_result"][0]
+        self.assertNotIn("exactly as pasted", read["text"])     # moved out: Read gives the file again
+        self.assertIn("const value0 =", read["text"])
+
+    def test_without_seen_an_edit_still_needs_a_read(self):
+        chat = Chat([{"Edit": {"path": "p.js", "old_string": "a", "new_string": "b"}}, "ok"])
+        try:
+            os.makedirs(chat.ws, exist_ok=True)
+            with open(os.path.join(chat.ws, "p.js"), "w") as f:
+                f.write("a\n")
+            events = chat.say("change a to b")
+        finally:
+            chat.close()
+        results = [e for e in events if e.get("type") == "tool_result"]
+        self.assertFalse(results[0]["ok"])
+        self.assertIn("Read", results[0]["text"])
 
     def test_tool_calls_after_the_last_step_note_are_not_run(self):
         reads = [{"Read": {"path": "stats.js"}}] * 4

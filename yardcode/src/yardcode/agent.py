@@ -70,9 +70,15 @@ CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly
 WORK_NOTE = ("# Your work folder\n"
              "This chat has its own private work folder, your working directory. Make, read and edit files there with Write, Read, "
              "Edit, LS, Glob and Grep, using plain names like app.js or src/util.py. Paths under /tmp or ~ go there too, and nothing "
-             "outside it can be opened. Files the user pastes are saved there; you are told their names. Nothing can run code here "
-             "(there's no shell), so check code by reading it back, not by writing a test to run. The user can't open the "
-             "folder: when you finish, show the final code (or the part you changed) in your reply.")
+             "outside it can be opened. Code the user pastes is saved there; you are told the file names. Change files with Edit "
+             "(small exact replacements), not by writing the whole file again. Nothing can run code here (there's no shell), so "
+             "check code by reading back only the part you changed (Read with offset and limit), not by writing a test to run. "
+             "After removing something, Grep for its name so no use of it is left behind. Before you say it's done, read back "
+             "what you changed and check it does all that was asked (a value you save must also be loaded and used). When you finish, say what you changed and show the changed parts; the user can download the files from the chat.")
+
+# Put in place of code the user pasted when the conversation no longer fits: the file in the work folder has it.
+PASTE_MOVED = ("[The code that was pasted here (%d lines) is in your work folder as %s, with every change you made since. It was "
+               "taken out of this message to make room: Read the part you need with offset and limit, or find it with Grep.]")
 
 # Sent once when a reply ends by announcing a step instead of taking it ("I'll edit the file to...").
 ACT_NUDGE = ("[You said what you'd do next but didn't do it. Do it now with a tool call. If the task is finished, give the final "
@@ -180,6 +186,7 @@ class Agent:
         self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
         self.act_nudged = False  # (see ACT_NUDGE)
         self.wrap_up = False     # the loop guard stopped the work: one last step to answer, no tools (see WRAP_NUDGE)
+        self.compact_warned = False   # "nothing to compress yet" is said once an answer, not before every step
         self.todo_refused = 0  # such turns in this answer that were refused (see _until_answer)
         self.todo_off = False  # TodoWrite taken away for the rest of the chat, after the model spammed it
         self.guard = LoopGuard()   # stops the same calls being made over and over (loopguard.py)
@@ -303,7 +310,10 @@ class Agent:
                 return True
         if not force and used < window * threshold:
             return True
-        # 2. summarize the earlier conversation
+        # 2. code the user pasted is in the work folder too: a pointer to its file takes its place
+        if self._move_pastes() and (reason == "overflow" or (not force and self.context_used() < window * threshold)):
+            return True
+        # 3. summarize the earlier conversation
         res = hooks.run_hooks(self.settings, "PreCompact", {"reason": reason}, self.ctx.cwd, session_id=self.session.id)
         _ = res
         self.fe.compacting("Compressing the conversation")
@@ -313,11 +323,42 @@ class Agent:
         except ValueError as e:
             if force:
                 raise
-            self.fe.warn(str(e))
+            if not self.compact_warned:
+                self.compact_warned = True
+                self.fe.warn(str(e))
             return saved > 0
         self.session.reset(new)
         self.last_prompt_tokens = 0
+        self.ctx.pasted.clear()         # the pasted code may be in the summary now, not word for word
         self.fe.compacted(before, after, summary)
+        return True
+
+    def _move_pastes(self):
+        """Take the code the user pasted (saved in the work folder, see serve.mark_seen) out of the conversation, a
+        note naming its file in its place. Each paste is moved once. True if anything was moved."""
+        pastes, self.ctx.pastes = self.ctx.pastes, {}
+        if not pastes:
+            return False
+        msgs, moved = [], []
+        for m in self.session.messages:
+            c = m.get("content")
+            if m.get("role") == "user" and isinstance(c, str):
+                for path, text in pastes.items():
+                    body = text.rstrip("\n")
+                    if len(body) >= 2000 and body in c:
+                        c = c.replace(body, PASTE_MOVED % (body.count("\n") + 1, os.path.basename(path)), 1)
+                        moved.append(path)
+                if c != m["content"]:
+                    m = dict(m, content=c)
+            msgs.append(m)
+        if not moved:
+            return False
+        for path in moved:
+            self.ctx.pasted.pop(path, None)     # Read gives the whole file again
+        self.session.reset(msgs)
+        self.last_prompt_tokens = 0
+        names = sorted(set(os.path.basename(p) for p in moved))
+        self.fe.info("Took the pasted code out of the conversation to make room: the AI reads it from %s now." % ", ".join(names))
         return True
 
     # ---- the loop -------------------------------------------------------------------------------------------
@@ -349,6 +390,7 @@ class Agent:
         self.todo_streak = 0
         self.act_nudged = False  # (see ACT_NUDGE)
         self.wrap_up = False
+        self.compact_warned = False
         self.todo_refused = 0
         self.guard.reset()
         self.inbox.clear()   # (sent during the last answer, after it ended: the page sends those again)
@@ -431,7 +473,8 @@ class Agent:
                     try:
                         self.maybe_compact(force=True, reason="overflow")
                     except ValueError as err:
-                        self.fe.error(str(err))
+                        self.fe.error("%s This chat is now too big for the model's context (%s tokens): start a new chat, or send "
+                                      "less at once." % (err, "{:,}".format(self.context_window)))
                         return final
                     continue
                 if e.kind == "tools" and not self.text_mode:
