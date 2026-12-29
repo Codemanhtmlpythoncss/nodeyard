@@ -1,0 +1,275 @@
+"""yardcode --workspace (the dashboard chat's work folder): every path lands in the folder, file:// and /tmp paths too,
+nothing outside it opens, file edits there need no OK, WebFetch on a file path is refused without an Allow card, and a
+reply that only announces its next step gets one nudge to take it."""
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "yardcode" / "src"))
+
+from yardcode import agent, perms                        # noqa: E402
+from yardcode.client import Completion                   # noqa: E402
+from yardcode.tools.base import Context, ToolError       # noqa: E402
+from yardcode.tools.files import Edit, Read, Write       # noqa: E402
+from yardcode.tools.web import WebFetch                  # noqa: E402
+
+
+class Settings(dict):
+    def get(self, key, default=None):
+        return super().get(key, default)
+
+
+def ctx_for(ws):
+    return Context(Settings(workspace=ws), cwd=ws)
+
+
+class PathTests(unittest.TestCase):
+    def setUp(self):
+        self.ws = os.path.realpath(tempfile.mkdtemp())
+        self.ctx = ctx_for(self.ws)
+
+    def test_paths_map_into_the_folder(self):
+        r = self.ctx.resolve
+        j = lambda *p: os.path.join(self.ws, *p)
+        self.assertEqual(r("app.js"), j("app.js"))
+        self.assertEqual(r("/tmp/worstfish.js"), j("worstfish.js"))
+        self.assertEqual(r("file:///tmp/worstfish.js"), j("worstfish.js"))
+        self.assertEqual(r("~/notes/a.txt"), j("notes", "a.txt"))
+        self.assertEqual(r(j("src", "x.py")), j("src", "x.py"))
+        self.assertEqual(r("../../etc/passwd"), j("etc", "passwd"))
+        self.assertEqual(r("/etc/passwd"), j("etc", "passwd"))
+        self.assertEqual(r(""), self.ws)
+        self.assertEqual(r("."), self.ws)
+
+    def test_without_a_workspace_paths_are_as_before(self):
+        d = tempfile.mkdtemp()
+        c = Context(Settings(), cwd=d)
+        self.assertIsNone(c.workspace)
+        self.assertEqual(c.resolve("/etc/passwd"), "/etc/passwd")
+        self.assertEqual(c.resolve("a.txt"), os.path.join(os.path.abspath(d), "a.txt"))
+
+    def test_write_read_edit_in_the_folder(self):
+        Write().run({"path": "/tmp/app.js", "content": "let n = 1\n"}, self.ctx)
+        self.assertTrue(os.path.isfile(os.path.join(self.ws, "app.js")))
+        self.assertIn("let n = 1", Read().run({"path": "file:///tmp/app.js"}, self.ctx).text)
+        Edit().run({"path": "app.js", "old_string": "1", "new_string": "2"}, self.ctx)
+        with open(os.path.join(self.ws, "app.js")) as f:
+            self.assertEqual(f.read(), "let n = 2\n")
+
+    def test_size_limits(self):
+        with self.assertRaises(ToolError):
+            Write().run({"path": "big.txt", "content": "x" * (Context.WORK_FILE_MAX + 1)}, self.ctx)
+        old = Context.WORK_FILES_MAX
+        Context.WORK_FILES_MAX = 2
+        try:
+            Write().run({"path": "a.txt", "content": "a"}, self.ctx)
+            Write().run({"path": "b.txt", "content": "b"}, self.ctx)
+            with self.assertRaises(ToolError):
+                Write().run({"path": "c.txt", "content": "c"}, self.ctx)
+            Read().run({"path": "a.txt"}, self.ctx)
+            Write().run({"path": "a.txt", "content": "again"}, self.ctx)   # overwriting is fine
+        finally:
+            Context.WORK_FILES_MAX = old
+
+
+class PermTests(unittest.TestCase):
+    def setUp(self):
+        self.ws = os.path.realpath(tempfile.mkdtemp())
+        self.ctx = ctx_for(self.ws)
+        self.p = perms.Permissions(Settings(permission_mode="default"), self.ctx)
+
+    def test_work_folder_edits_need_no_ok(self):
+        d = self.p.decide(Write(), {"path": "/tmp/app.js", "content": "x"})
+        self.assertEqual(d.action, "allow")
+        self.assertEqual(self.p.decide(Read(), {"path": "~/.ssh/id_rsa"}).action, "allow")   # (it's the folder's own .ssh, not the server's)
+
+    def test_a_link_out_of_the_folder_is_refused(self):
+        os.symlink("/etc", os.path.join(self.ws, "out"))
+        d = self.p.decide(Read(), {"path": "out/hosts"})
+        self.assertEqual(d.action, "deny")
+        self.assertIn("work folder", d.reason)
+        bypass = perms.Permissions(Settings(permission_mode="bypassPermissions"), self.ctx)
+        self.assertEqual(bypass.decide(Read(), {"path": "out/hosts"}).action, "deny")
+
+    def test_webfetch_on_a_file_is_refused_without_a_card(self):
+        for url in ("file:///tmp/worstfish.js", "/tmp/worstfish.js", "~/a.txt", "./x.js"):
+            d = self.p.decide(WebFetch(), {"url": url})
+            self.assertEqual(d.action, "deny", url)
+            self.assertIn("Read", d.reason)
+        self.assertEqual(self.p.decide(WebFetch(), {"url": "https://example.com/x"}).action, "ask")
+        self.assertEqual(perms.not_a_web_address("example.com:8080/x"), "")
+        self.assertEqual(perms.not_a_web_address("localhost:3000"), "")
+
+
+class PromptTests(unittest.TestCase):
+    def test_announce_detector(self):
+        yes = ["I'll edit the JavaScript file to fix the bug.", "Here it is.\n\nNow I'll run it to check.", "Okay, let me read the file first.",
+               "I will now go ahead and update app.js:"]
+        no = ["Let me know if you want more.", "I'll be happy to help!", "Done: the loop bound was wrong.", "Should I edit it?",
+              "I fixed it. Run it with:\n\n```\nnode app.js\n```"]
+        for t in yes:
+            self.assertTrue(agent.announces_only(t), t)
+        for t in no:
+            self.assertFalse(agent.announces_only(t), t)
+
+    def test_chat_prompt_says_act_and_recover(self):
+        self.assertIn("Do the work, don't describe it", agent.CHAT_SYSTEM)
+        self.assertIn("never repeat a failed call", agent.CHAT_SYSTEM)
+        self.assertIn("work folder", agent.WORK_NOTE)
+
+    def test_prompt_tokens_count_the_cached_part(self):
+        c = Completion()
+        c.timings = {"prompt_n": 19, "cache_n": 10967}
+        self.assertEqual(c.prompt_tokens, 10986)
+        self.assertEqual(c.read_tokens, 19)
+        c.usage = {"prompt_tokens": 19}
+        self.assertEqual(c.prompt_tokens, 10986)
+        c2 = Completion()
+        c2.usage = {"prompt_tokens": 500}
+        self.assertEqual(c2.prompt_tokens, 500)
+
+
+class Model(BaseHTTPRequestHandler):
+    """Answers from `script`: a dict = one tool call {name: args}, a string = that text as the answer."""
+    seen = []
+    script = []
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        self._send({"object": "list", "data": [{"id": "m", "object": "model", "context_length": 32768}]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if not body.get("messages"):
+            return self._send({"choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}]})
+        Model.seen.append(body)
+        n = len(Model.seen)
+        step = Model.script[n - 1] if n <= len(Model.script) else "done"
+        if isinstance(step, dict):
+            (name, args), = step.items()
+            msg = {"role": "assistant", "content": "", "tool_calls": [
+                {"index": 0, "id": "c%d" % n, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+            reason = "tool_calls"
+        else:
+            msg, reason = {"role": "assistant", "content": step}, "stop"
+        self._send({"choices": [{"index": 0, "message": msg, "finish_reason": reason}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11}})
+
+
+class Chat:
+    def __init__(self, script, tools="Read,Write,Edit,LS,Glob,Grep,WebFetch", mode="default", extra=()):
+        Model.seen, Model.script = [], list(script)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        home = tempfile.mkdtemp()
+        self.ws = os.path.join(home, "work", "chat1")
+        env = dict(os.environ, HOME=home, YARDCODE_HOME=home + "/y", YARDCODE_DATA=home + "/d", YARDCODE_API_KEY="x", NO_COLOR="1")
+        self.p = subprocess.Popen([sys.executable, str(ROOT / "yardcode" / "bin" / "yardcode"), "--serve-json", "--no-session", "--tools", tools,
+                                   "--api-base", "http://127.0.0.1:%d/v1" % self.srv.server_address[1], "--model", "m",
+                                   "--permission-mode", mode, "--no-color", "--workspace", self.ws, "--cwd", self.ws] + list(extra),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        self.lines = queue.Queue()
+        threading.Thread(target=lambda: [self.lines.put(l) for l in self.p.stdout], daemon=True).start()
+        while json.loads(self.lines.get(timeout=30)).get("type") != "ready":
+            pass
+
+    def say(self, text):
+        self.p.stdin.write(json.dumps({"type": "user", "text": text}) + "\n")
+        self.p.stdin.flush()
+        events = []
+        while True:
+            ev = json.loads(self.lines.get(timeout=60))
+            events.append(ev)
+            if ev.get("type") == "permission":
+                raise AssertionError("asked for permission: %r" % ev)
+            if ev.get("type") == "done":
+                return events
+
+    def close(self):
+        self.p.kill()
+        self.p.wait()
+        for f in (self.p.stdin, self.p.stdout, self.p.stderr):
+            f.close()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class ServeTests(unittest.TestCase):
+    def test_write_then_fix_a_bug_in_the_work_folder(self):
+        bug = "for (let i = 0; i <= xs.length; i++) t += xs[i];"
+        chat = Chat([{"Write": {"path": "/tmp/app.js", "content": "let t = 0;\n" + bug + "\n"}},
+                     {"WebFetch": {"url": "file:///tmp/app.js"}},
+                     {"Read": {"path": "file:///tmp/app.js"}},
+                     {"Edit": {"path": "app.js", "old_string": "<=", "new_string": "<"}},
+                     "Fixed: the loop now stops at i < xs.length."])
+        try:
+            events = chat.say("write a JS file, then fix a bug in it")
+        finally:
+            chat.close()
+        with open(os.path.join(chat.ws, "app.js")) as f:
+            self.assertIn("i < xs.length", f.read())
+        results = [e for e in events if e.get("type") == "tool_result"]
+        self.assertEqual([r["name"] for r in results], ["Write", "WebFetch", "Read", "Edit"])
+        self.assertEqual([r["ok"] for r in results], [True, False, True, True])
+        self.assertIn("use Read", results[1]["text"])
+        self.assertEqual(results[0].get("file"), "app.js")
+        self.assertEqual(results[3].get("file"), "app.js")
+        self.assertIn("# Your work folder", Model.seen[0]["messages"][0]["content"])
+
+    def test_no_shell_or_python_with_a_work_folder(self):
+        chat = Chat(["hi"], tools="Read,Write,Bash,Python")
+        try:
+            chat.say("hello")
+        finally:
+            chat.close()
+        names = [t["function"]["name"] for t in Model.seen[0].get("tools") or []]
+        self.assertIn("Write", names)
+        self.assertNotIn("Bash", names)
+        self.assertNotIn("Python", names)
+
+    def test_remote_python_keeps_local_work_folder_tools(self):
+        chat = Chat(["hi"], tools="Read,Write,Python", extra=["--remote-tools", "Python"])
+        try:
+            chat.say("hello")
+        finally:
+            chat.close()
+        names = [t["function"]["name"] for t in Model.seen[0].get("tools") or []]
+        self.assertTrue({"Read", "Write", "Python"} <= set(names), names)
+
+    def test_announcing_without_acting_gets_one_nudge(self):
+        chat = Chat(["I'll edit app.js to fix the loop.", {"Write": {"path": "app.js", "content": "ok\n"}}, "Done.",
+                     "I'll edit it again.", "still talking"])
+        try:
+            chat.say("fix it")
+            self.assertEqual(len(Model.seen), 3)
+            last = Model.seen[1]["messages"][-1]
+            self.assertEqual(last["role"], "user")
+            self.assertIn("didn't do it", last["content"])
+            self.assertTrue(os.path.isfile(os.path.join(chat.ws, "app.js")))
+            chat.say("again")   # a new answer: one nudge again, and only one
+            self.assertEqual(len(Model.seen), 5)
+        finally:
+            chat.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

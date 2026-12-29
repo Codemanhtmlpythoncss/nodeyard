@@ -33,14 +33,15 @@ SYSTEM = """You are yardcode, a coding agent running in the user's terminal. You
 - When asked to write or show code — a script, function or snippet — put it in your reply in a code block by default. Only create or edit a file when the user asks you to save it, names a file to write, or is clearly working in a project on disk; never write a file to their home directory unprompted.
 - Find out facts with tools instead of guessing. Read a file before you edit it. Prefer Edit over Write for existing files, and Grep/Glob/LS over shell find/grep/ls.
 %TODO%- Make the smallest change that solves the problem, match the existing style, and don't add things nobody asked for.
-- After changing code, check it: run the tests, linter or build if you can tell how.
+- Do the work, don't describe it: when you say what you'll do next, make that tool call in the same reply, and never end a reply with "I'll ...". Stop when the task is done or you need the user.
+- After changing code, check it: run the tests, linter or build if you can tell how. If a call fails, read the error and change the path, arguments or tool; never repeat a failed call unchanged.
 - Don't commit, push or delete things unless asked. Commands run on the user's real machine; the user approves risky ones. If something is denied, don't retry it: adapt or ask.
 - For current facts, news or documentation use WebSearch, then WebFetch the best results, and cite the addresses you used.
 - If you really need a decision or missing information, use AskUserQuestion.
 - When you finish, say what you did and anything the user must do next, in a few lines."""
 SYSTEM = SYSTEM.replace("%TODO%", TODO_LINE)
 
-SYSTEM_SMALL = """You are yardcode, a coding agent in the user's terminal. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two — do NOT call a tool. When asked to write a script or code, show it in a code block in your reply; only save it to a file if the user asks you to or names a file — never write a file to their home directory unprompted. Use tools only when the request needs them: to read, edit or run code (read a file before editing; don't guess), use Weather only when asked about the weather, and for other current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask. When done, say what you did in a few lines."""
+SYSTEM_SMALL = """You are yardcode, a coding agent in the user's terminal. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two — do NOT call a tool. When asked to write a script or code, show it in a code block in your reply; only save it to a file if the user asks you to or names a file — never write a file to their home directory unprompted. Use tools only when the request needs them: to read, edit or run code (read a file before editing; don't guess), use Weather only when asked about the weather, and for other current facts use WebSearch then WebFetch and name the addresses you used. When you say you'll do something, do it in the same reply with a tool call. If a tool fails or is denied, change the approach instead of repeating it, or ask. Be brief. When done, say what you did in a few lines."""
 
 # Run by an app's chat (the nodeyard dashboard, `--serve-json`): no "yardcode" or "terminal" identity there.
 CHAT_SYSTEM = """You are a helpful AI assistant in a chat. You can use tools when a request needs them.
@@ -50,12 +51,45 @@ CHAT_SYSTEM = """You are a helpful AI assistant in a chat. You can use tools whe
 - Answer greetings, small talk and things you already know directly, in one short reply: don't call a tool for them.
 - When asked to write or show code, put it in your reply in a code block. Only save it to a file if the user asks you to or names a file.
 - Only use a tool that fits the request. Never call a tool for something unrelated to it (for example music tools for a coding question).
-- Read a file before you edit it, and find facts with tools instead of guessing.
+- Read a file before you edit it, and find facts with tools instead of guessing. Don't guess file names: list or search first.
 - For current facts use WebSearch, then WebFetch the best results, and cite the addresses you used.
-- Don't commit, push or delete things unless asked. If a tool is denied, adapt or ask.
+- Don't commit, push or delete things unless asked.
+
+# Doing a task with tools
+- Do the work, don't describe it. When you say what you'll do next ("I'll fix the loop"), make that tool call in the same reply. Never end a reply with a plan or "I'll ...": end it when the task is done, or when you need something only the user can give.
+- Work in short steps: a tool call or two, look at what came back, then the next step.
+- Check every result. If a call fails or is denied, read why and change something (the path, the arguments, the tool) before trying again; never repeat a failed call unchanged.
+- Finish the whole task. After changing code, read the changed part back (or run it, if you can) and fix what's wrong.
 - When you finish a task, say what you did in a few lines."""
 
-CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. Be brief. If a tool is denied, adapt or ask."""
+CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. When you say you'll do something, do it in the same reply with a tool call. If a tool fails or is denied, change the approach instead of repeating it, or ask. Be brief."""
+
+# Added to the instructions when there is a work folder (--workspace: the dashboard's chats).
+WORK_NOTE = ("# Your work folder\n"
+             "This chat has its own private work folder, your working directory. Make, read and edit files there with Write, Read, "
+             "Edit, LS, Glob and Grep, using plain names like app.js or src/util.py. Paths under /tmp or ~ go there too, and nothing "
+             "outside it can be opened. Files the user pastes are saved there; you are told their names. The user can't open the "
+             "folder: when you finish, show the final code (or the part you changed) in your reply.")
+
+# Sent once when a reply ends by announcing a step instead of taking it ("I'll edit the file to...").
+ACT_NUDGE = ("[You said what you'd do next but didn't do it. Do it now with a tool call. If the task is finished, give the final "
+             "result instead; if no tool can do it, write the result in your reply.]")
+ANNOUNCE = re.compile(r"(?:^|[.!:;]\s+|\n)(?:(?:ok(?:ay)?|alright|sure|now|next|first|so|then|great)[,!.]?\s+)?"
+                      r"(?:i'll|i will|i'm going to|i am going to|i'm gonna|let me|let's)\s+(?:\w+\s+){0,3}?"
+                      r"(?:edit|fix|update|change|write|create|make|read|open|check|look|search|run|test|add|remove|rewrite|modify|"
+                      r"apply|save|start|implement|patch|replace|list|find|fetch|call|use|try|correct|refactor|build|install|debug|"
+                      r"verify|inspect|examine|review|go)\b", re.I)
+
+
+def announces_only(text):
+    """True when a reply's last paragraph promises a step ("Now I'll edit app.js to fix it.") and nothing came after it."""
+    t = (text or "").strip()
+    if not t or t.endswith("?"):
+        return False
+    last = re.split(r"\n\s*\n", t)[-1].strip()
+    if len(last) > 400 or "```" in last or re.search(r"\b(let me know|if you|would you|do you want|want me to|shall i)\b", last, re.I):
+        return False
+    return bool(ANNOUNCE.search(last))
 
 TODO_DO_IT = ("Do the first task now with your other tools. If the task is to change code or text that is in the user's message, "
               "write the whole changed version in your reply now: no tool is needed for that.")
@@ -125,6 +159,7 @@ class Agent:
         self._tools_key = None
         self.turns_in_run = 0
         self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
+        self.act_nudged = False  # (see ACT_NUDGE)
         self.todo_refused = 0  # such turns in this answer that were refused (see _until_answer)
         self.todo_off = False  # TodoWrite taken away for the rest of the chat, after the model spammed it
         self.guard = LoopGuard()   # stops the same calls being made over and over (loopguard.py)
@@ -157,6 +192,8 @@ class Agent:
             parts = [SYSTEM_SMALL if key[0] == "tiny" else (SYSTEM.replace(TODO_LINE, "") if self.todo_off else SYSTEM)]
         if self.system_extra:
             parts.append(self.system_extra)
+        if getattr(self.ctx, "workspace", None):
+            parts.append(WORK_NOTE)
         if self.memory_text and not self.depth:
             parts.append("# Instructions from the user's files (follow them)\n" + self.memory_text)
         if self.settings.get("system_prompt_extra"):
@@ -290,6 +327,7 @@ class Agent:
         self.recent_fail = {}
         self.turns_in_run = 0
         self.todo_streak = 0
+        self.act_nudged = False  # (see ACT_NUDGE)
         self.todo_refused = 0
         self.guard.reset()
         self.inbox.clear()   # (sent during the last answer, after it ended: the page sends those again)
@@ -415,6 +453,13 @@ class Agent:
                     self.fe.warn("The model ran out of room before answering (context full or max reply length reached).")
                 if self.depth == 0 and self.inbox and not self.stop.is_set():
                     continue    # the user said more while it answered: read that too, in this same answer
+                # "I'll edit the file to fix it." and then nothing: small models often stop there. Once per answer,
+                # tell it to take that step (a cheap extra turn; the answer so far stays on screen).
+                if (not self.act_nudged and comp.finish != "length" and not self.stop.is_set() and self.active_tools()
+                        and announces_only(content)):
+                    self.act_nudged = True
+                    self.session.add({"role": "user", "_synthetic": "nudge", "content": ACT_NUDGE})
+                    continue
                 return final
             # Small models can get stuck rewriting their task list instead of working. On the third turn in a row that
             # does nothing but TodoWrite, TodoWrite is taken away for the rest of the chat (the tool list changes once,
@@ -601,6 +646,10 @@ class Agent:
             res = Result("The %s tool crashed: %s: %s" % (tool.name, type(e).__name__, e), error=True, summary="Crashed")
         text = util.truncate_middle(res.text or "", max(2000, ctx.limit()), "characters")
         res.text = text
+        if getattr(ctx, "workspace", None) and tool.kind == "edit" and not res.error and tool.name != "Memory":
+            f = ctx.resolve(args.get("path", args.get("file_path", "")))
+            if ctx.in_work_folder(f) and os.path.isfile(f):
+                res.meta["file"] = os.path.relpath(f, ctx.workspace)
 
         # remember what the model may fetch later: addresses in search results
         if tool.name == "WebSearch" and not res.error:

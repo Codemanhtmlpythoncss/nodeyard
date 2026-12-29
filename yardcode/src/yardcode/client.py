@@ -47,7 +47,11 @@ class Completion:
 
     @property
     def prompt_tokens(self):
-        return int(self.usage.get("prompt_tokens") or self.timings.get("prompt_n") or 0)
+        """The whole prompt, cached part included. llama.cpp's timings.prompt_n counts only the tokens it read this step
+        (a few, when the rest came from its cache), and some servers put the same number in usage: take the bigger."""
+        t = self.timings
+        whole = int(t.get("prompt_n") or 0) + int(t.get("cache_n") or 0) if t.get("prompt_n") is not None else 0
+        return max(int(self.usage.get("prompt_tokens") or 0), whole)
 
     @property
     def cached_tokens(self):
