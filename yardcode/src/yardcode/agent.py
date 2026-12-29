@@ -4,6 +4,7 @@ It handles native tool calls and the text fallback, permission rules and hooks, 
 compression, and sub-agents (the Task tool).
 """
 import collections
+import hashlib
 import json
 import os
 import platform
@@ -60,15 +61,17 @@ CHAT_SYSTEM = """You are a helpful AI assistant in a chat. You can use tools whe
 - Work in short steps: a tool call or two, look at what came back, then the next step.
 - Check every result. If a call fails or is denied, read why and change something (the path, the arguments, the tool) before trying again; never repeat a failed call unchanged.
 - Finish the whole task. After changing code, read the changed part back (or run it, if you can) and fix what's wrong.
+- If the code already does what's asked (the bug you were told about isn't there), say so and show why; don't change working code, and never undo your own change unless it was wrong.
 - When you finish a task, say what you did in a few lines."""
 
-CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. When you say you'll do something, do it in the same reply with a tool call. If a tool fails or is denied, change the approach instead of repeating it, or ask. Be brief."""
+CHAT_SYSTEM_SMALL = """You are a helpful AI assistant in a chat. Answer directly when you can: for greetings, small talk and things you already know, just reply in a sentence or two, with no tool call. When asked for code, show it in a code block in your reply; only save it to a file if the user asks. Use a tool only when the request needs that tool: never one unrelated to the request (no music tools for a coding question). For current facts use WebSearch then WebFetch and name the addresses you used. When you say you'll do something, do it in the same reply with a tool call. If a tool fails or is denied, change the approach instead of repeating it, or ask. If the code already does what's asked, say so instead of changing it. Be brief."""
 
 # Added to the instructions when there is a work folder (--workspace: the dashboard's chats).
 WORK_NOTE = ("# Your work folder\n"
              "This chat has its own private work folder, your working directory. Make, read and edit files there with Write, Read, "
              "Edit, LS, Glob and Grep, using plain names like app.js or src/util.py. Paths under /tmp or ~ go there too, and nothing "
-             "outside it can be opened. Files the user pastes are saved there; you are told their names. The user can't open the "
+             "outside it can be opened. Files the user pastes are saved there; you are told their names. Nothing can run code here "
+             "(there's no shell), so check code by reading it back, not by writing a test to run. The user can't open the "
              "folder: when you finish, show the final code (or the part you changed) in your reply.")
 
 # Sent once when a reply ends by announcing a step instead of taking it ("I'll edit the file to...").
@@ -79,6 +82,17 @@ ANNOUNCE = re.compile(r"(?:^|[.!:;]\s+|\n)(?:(?:ok(?:ay)?|alright|sure|now|next|
                       r"(?:edit|fix|update|change|write|create|make|read|open|check|look|search|run|test|add|remove|rewrite|modify|"
                       r"apply|save|start|implement|patch|replace|list|find|fetch|call|use|try|correct|refactor|build|install|debug|"
                       r"verify|inspect|examine|review|go)\b", re.I)
+
+
+def _file_digest(path):
+    """A digest of a file's content ("" for no file, or one too big to bother), to notice edits that undo each other."""
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= 4000000:
+            with open(path, "rb") as f:
+                return hashlib.sha1(f.read()).hexdigest()
+    except OSError:
+        pass
+    return ""
 
 
 def announces_only(text):
@@ -93,6 +107,11 @@ def announces_only(text):
 
 TODO_DO_IT = ("Do the first task now with your other tools. If the task is to change code or text that is in the user's message, "
               "write the whole changed version in your reply now: no tool is needed for that.")
+# Sent once when the loop guard stops the work (loopguard.py): one last step to answer from what it has, with no tools.
+WRAP_NUDGE = ("[Stop using tools now: your last steps repeated earlier calls and got nowhere, so no more tool calls will run in this "
+              "answer. Answer the user now from what you already have. If the code already does what was asked, say so and show "
+              "why; if something is still wrong, or you can't tell, say what and why.]")
+
 TODO_NUDGE = "[Stop planning: TodoWrite is off. Do the work now, not another plan. " + TODO_DO_IT + "]"
 
 MUSIC_TOOLS = {"MusicLibrary", "CreateMusicPlaylist"}
@@ -160,6 +179,7 @@ class Agent:
         self.turns_in_run = 0
         self.todo_streak = 0   # model turns in a row that did nothing but TodoWrite
         self.act_nudged = False  # (see ACT_NUDGE)
+        self.wrap_up = False     # the loop guard stopped the work: one last step to answer, no tools (see WRAP_NUDGE)
         self.todo_refused = 0  # such turns in this answer that were refused (see _until_answer)
         self.todo_off = False  # TodoWrite taken away for the rest of the chat, after the model spammed it
         self.guard = LoopGuard()   # stops the same calls being made over and over (loopguard.py)
@@ -328,6 +348,7 @@ class Agent:
         self.turns_in_run = 0
         self.todo_streak = 0
         self.act_nudged = False  # (see ACT_NUDGE)
+        self.wrap_up = False
         self.todo_refused = 0
         self.guard.reset()
         self.inbox.clear()   # (sent during the last answer, after it ended: the page sends those again)
@@ -455,11 +476,19 @@ class Agent:
                     continue    # the user said more while it answered: read that too, in this same answer
                 # "I'll edit the file to fix it." and then nothing: small models often stop there. Once per answer,
                 # tell it to take that step (a cheap extra turn; the answer so far stays on screen).
-                if (not self.act_nudged and comp.finish != "length" and not self.stop.is_set() and self.active_tools()
+                if (not self.act_nudged and not self.wrap_up and comp.finish != "length" and not self.stop.is_set() and self.active_tools()
                         and announces_only(content)):
                     self.act_nudged = True
                     self.session.add({"role": "user", "_synthetic": "nudge", "content": ACT_NUDGE})
                     continue
+                return final
+            if self.wrap_up:
+                # it was told to answer without tools and called one anyway: nothing more runs in this answer
+                if not self.text_mode:
+                    for c in calls:
+                        self.session.add({"role": "tool", "tool_call_id": c["id"],
+                                          "content": "[Not run: you were told to stop using tools and answer.]"})
+                self._loop_stopped()
                 return final
             # Small models can get stuck rewriting their task list instead of working. On the third turn in a row that
             # does nothing but TodoWrite, TodoWrite is taken away for the rest of the chat (the tool list changes once,
@@ -491,9 +520,17 @@ class Agent:
                 if not self.text_mode:   # (in text mode the refusal above already came as a user message)
                     self.session.add({"role": "user", "_synthetic": "nudge", "content": TODO_NUDGE})
             if self.guard.end_step():
-                self.fe.stopped("loop", "Stopped: the AI kept repeating the same steps (%s) and wasn't getting anywhere. "
-                                        "Try asking in other words, or say \"continue\" to let it try again." % self.guard.describe())
+                if not self.wrap_up:
+                    # rather than stop with nothing said, one last step to answer from what it found (it often has the answer)
+                    self.wrap_up = True
+                    self.session.add({"role": "user", "_synthetic": "nudge", "content": WRAP_NUDGE})
+                    continue
+                self._loop_stopped()
                 return final
+
+    def _loop_stopped(self):
+        self.fe.stopped("loop", "Stopped: the AI kept repeating the same steps (%s) and wasn't getting anywhere. "
+                                "Try asking in other words, or say \"continue\" to let it try again." % self.guard.describe())
 
     def context_status(self):
         used = self.context_used()
@@ -601,6 +638,16 @@ class Agent:
                 res = Result(self.guard.reused_text(prior), summary="Same result as before")
             fe.tool_result(cid, tool.name, res, self.depth)
             return self._tool_msg(call, res.text)
+        # a file the model keeps changing back to an earlier version (loopguard.py)
+        fpath = fbefore = ""
+        if tool.kind == "edit" and tool.name != "Memory" and tool.name not in (getattr(ctx, "remote_tools", None) or ()):
+            fpath = ctx.resolve(args.get("path", args.get("file_path", "")))
+            note = self.guard.file_blocked(tool.name, fpath)
+            if note:
+                res = Result(note, error=True, summary="Not run: edits going back and forth")
+                fe.tool_result(cid, tool.name, res, self.depth)
+                return self._tool_msg(call, res.text)
+            fbefore = _file_digest(fpath)
 
         # permission
         decision = self.perms.decide(tool, args)
@@ -656,6 +703,8 @@ class Agent:
             for u in re.findall(r"^\s+(https?://\S+)$", text, re.M):
                 self.perms.known_urls.add(u)
         res.text += self.guard.after(tool.name, args, tool.kind, text, res.error, res.summary, noop=bool(res.meta.get("noop")))
+        if fpath and not res.error:
+            res.text += self.guard.file_changed(tool.name, fpath, fbefore, _file_digest(fpath))
         # a call that keeps failing the same way gets a nudge
         key = (tool.name, json.dumps(args, sort_keys=True)[:300])
         if res.error:
