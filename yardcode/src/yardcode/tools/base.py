@@ -27,6 +27,8 @@ class Context:
         self.cwd = os.path.abspath(cwd or os.getcwd())
         self.frontend = frontend
         self.read_state = {}        # path -> mtime when the model last read it (edits need a fresh read)
+        self.pasted = {}            # path -> mtime of a file whose whole text is in the user's message (no need to read it)
+        self.pastes = {}            # path -> that text, until it is taken out of the conversation to make room
         self.shells = {}            # background shells
         self.todos = []
         self.checkpoint = None      # set by the session: callable(path) saving a file's old content before it changes

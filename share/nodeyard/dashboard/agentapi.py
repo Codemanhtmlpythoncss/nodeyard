@@ -170,12 +170,16 @@ def save_pasted(folder, text):
             continue
         put(_safe_name(m.group(1)), m.group(2) + "\n")
     rest = FILE_TAG.sub("", text)
+    blocks = [(m.group(2), EXT.get(m.group(1).lower(), "")) for m in FENCE.finditer(rest)]
+    if not blocks:
+        raw = split_pasted_code(rest)    # code pasted straight into the message, with no ``` around it
+        if raw:
+            blocks = [raw]
     n = 1
-    for m in FENCE.finditer(rest):
-        body = m.group(2)
+    for body, ext in blocks:
         if body.count("\n") + 1 < PASTE_LINES and len(body) < PASTE_CHARS:
             continue
-        ext = EXT.get(m.group(1).lower(), "txt")
+        ext = ext or _guess_ext(rest, body)
         same = _same_paste(folder, ext, body + "\n")
         if same:   # (the same message again, say a retry: no second copy)
             saved.append(same)
@@ -185,6 +189,77 @@ def save_pasted(folder, text):
         put("pasted-%d.%s" % (n, ext), body + "\n")
         n += 1
     return saved
+
+
+# Code pasted with no ``` around it ("edit this file: /* ... */"): where it starts, and which lines look like code.
+CODE_START = re.compile(r"(?:/\*|//|#!|#include\b|import\s|from\s+\S+\s+import\b|export\s|(?:async\s+)?function\b|(?:var|let|const)\s+[\w{\[]|"
+                        r"class\s+\w|def\s+\w|package\s+\w|using\s+\w|public\s|<\?php|<!DOCTYPE|<html|<script|<\?xml|\"use strict\"|'use strict')", re.I)
+CODE_MARK = re.compile(r"[{};]|\w\(.*\)|\s=\s|=>|==|^\s*[*#@}\])]|^\s*(?:return|if|else|elif|for|while|try|catch|except|switch|case|"
+                       r"pass|break|continue|print|echo|end|fi|done)\b|[,:(\[`]\s*$")
+PROSE = re.compile(r"^[A-Za-z][A-Za-z ,'\u2019-]*[A-Za-z.!?]$")
+
+
+def _code_line(line):
+    t = line.strip()
+    return bool(CODE_START.match(t) or CODE_MARK.search(t))
+
+
+def split_pasted_code(text):
+    """(code, "") for a big piece of code pasted into TEXT with no ``` fences around it, else None. The code starts at
+    the first line (of the first 15) that opens like code, or after "...:" on a line of words; trailing lines of
+    plain words ("thanks!") are left out."""
+    lines = text.split("\n")
+    if len(lines) < PASTE_LINES and len(text) < PASTE_CHARS:
+        return None
+    for i, line in enumerate(lines[:15]):
+        t = line.strip()
+        col = None
+        if CODE_START.match(t):
+            col = len(line) - len(line.lstrip())
+        else:
+            m = re.search(r"[A-Za-z].*?[:.!?]\s+(?=%s)" % CODE_START.pattern, line)
+            if m:
+                col = m.end()
+        if col is None:
+            continue
+        body = [line[col:]] + lines[i + 1:]
+        while body and (not body[-1].strip() or (PROSE.match(body[-1].strip()) and not _code_line(body[-1]))):
+            body.pop()
+        filled = [b for b in body if b.strip()]
+        code = sum(1 for b in filled if _code_line(b))
+        if len(filled) >= 20 and code >= 0.6 * len(filled):
+            return "\n".join(body), ""
+    return None
+
+
+def _guess_ext(prose, code):
+    """The file type of pasted code: a type named in the message ("this js file", "app.py"), else from the code."""
+    head = prose.split(code[:40])[0] if code[:40] in prose else prose[:400]
+    for m in re.finditer(r"\.([A-Za-z+]{1,10})\b|\b([A-Za-z+#]+)\s+(?:file|code|script|program)\b", head):
+        ext = EXT.get((m.group(1) or m.group(2) or "").lower())
+        if ext:
+            return ext
+    if re.search(r"<\?php", code):
+        return "php"
+    if re.search(r"(?i)<!DOCTYPE html|<html", code):
+        return "html"
+    if re.search(r"(?m)^#include\b", code):
+        return "c"
+    if re.search(r"(?m)^\s*def \w+\(.*\):\s*$|^(?:from \S+ )?import \w[\w.]*(?: as \w+)?\s*$", code) and not re.search(r";\s*$", code, re.M):
+        return "py"
+    if re.search(r"\b(?:function|const|let|var)\b|=>|console\.log|require\(", code):
+        return "js"
+    return "txt"
+
+
+def paste_note(names):
+    """What the AI is told about the files saved from the user's message (their text is in the message already)."""
+    one = len(names) == 1
+    return ("[%s in your work folder as %s, exactly as in the message above, and count%s as read: change %s with Edit (old_string "
+            "copied exactly from the code above) without reading %s first. When you finish, say what you changed and show only the "
+            "changed parts: the user downloads the whole file from the chat.]"
+            % ("That code is" if one else "Those files are", ", ".join(names), "s" if one else "", "it" if one else "them",
+               "it" if one else "them"))
 
 
 def _same_paste(folder, ext, body):
@@ -507,13 +582,14 @@ class Agents:
                              music_cookie=h.headers.get("Cookie", "") if "music" in plugins else "")
         except AgentError as e:
             return h._json({"ok": False, "error": str(e)}, e.code)
+        names = []
         if "workfolder" in plugins:
             try:
                 names = save_pasted(self.work_dir(owner, cid), text)
             except (OSError, AgentError):
                 names = []
             if names:
-                text += "\n\n[Also saved in your work folder: %s. Open %s by name to work on it.]" % (", ".join(names), "it" if len(names) == 1 else "them")
+                text += "\n\n" + paste_note(names)
         fresh = not getattr(pr, "started", False)
         pr.started = True
         history = body.get("history")
@@ -540,14 +616,14 @@ class Agents:
             if turn is None:
                 return h._json({"ok": False, "error": "That answer id is taken."}, 409)
             pr.busy, pr.turn = True, turn
-        threading.Thread(target=self._work, args=(pr, turn, text, target), name="agent-" + tid[:8], daemon=True).start()
+        threading.Thread(target=self._work, args=(pr, turn, text, target, names), name="agent-" + tid[:8], daemon=True).start()
         try:
             turns.send_headers(h, turn)
         except OSError:
             return
         turn.follow(h, 0)
 
-    def _work(self, pr, turn, text, target):
+    def _work(self, pr, turn, text, target, seen=()):
         """One turn of the chat's agent, into a Turn (turns.py): it carries on if the page's connection drops, and the
         page picks up the events it missed when it reconnects."""
         lifecycle = getattr(self.ctx, "lifecycle", None)
@@ -565,7 +641,7 @@ class Agents:
         try:
             while not pr.q.empty():   # leftovers of an interrupted turn
                 pr.q.get_nowait()
-            pr.send({"type": "user", "text": text})
+            pr.send({"type": "user", "text": text, "seen": list(seen)})   # (files in the message: they count as read)
             while True:
                 try:
                     ev = pr.q.get(timeout=15)

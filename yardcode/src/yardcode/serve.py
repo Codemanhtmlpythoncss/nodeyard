@@ -12,7 +12,9 @@ Out (one JSON object per line):
   todos {items}  usage {prompt, completion, tok_s, context}  info/warn/error {text}  compacting/compacted  mode {mode}  done {text}
   injected {id, text}   (an inject message went into the conversation)
 In:
-  {"type": "user", "text": "..."}          {"type": "interrupt"}              {"type": "quit"}
+  {"type": "user", "text": "...", "seen": ["pasted-1.js"]}    {"type": "interrupt"}    {"type": "quit"}
+                                                   seen: work-folder files whose whole text is in this message
+                                                   (pasted code): they count as read, so Edit needs no Read first
   {"type": "inject", "id": "...", "text": "..."}   a message sent while an answer is being written: the model reads it
                                                    before its next step (dropped if the answer ends first: send it again)
   {"type": "permission_reply", "id": "...", "decision": "allow|deny", "scope": "once|session|project", "feedback": ""}
@@ -23,6 +25,7 @@ Remote tools (--remote-tools Read,Bash,...): those tools don't run here. Out: re
 in: {"type": "remote_result", "id": "...", "output": "...", "is_error": false, "summary": ""}. No answer in 180 s = an error.
 """
 import json
+import os
 import queue
 import time
 import sys
@@ -277,6 +280,7 @@ def serve(app, window, remote=None):
         t = msg.get("type")
         try:
             if t == "user":
+                mark_seen(ag.ctx, msg.get("seen"))
                 ag.run(str(msg.get("text", "")))
             elif t == "command":
                 command(app, ag, fe, msg)
@@ -284,6 +288,24 @@ def serve(app, window, remote=None):
             emit({"type": "error", "text": "%s: %s" % (type(e).__name__, e)})
             emit({"type": "done", "text": ""})
     app.shutdown()
+
+
+def mark_seen(ctx, names):
+    """Files in the work folder that the user's message holds in full (the dashboard saves pasted code there):
+    the model has their text already, so they count as read."""
+    if not ctx.workspace or not isinstance(names, list):
+        return
+    for name in names[:20]:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        path = ctx.resolve(name)
+        if ctx.in_work_folder(path) and os.path.isfile(path):
+            ctx.read_state[path] = ctx.pasted[path] = os.path.getmtime(path)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    ctx.pastes[path] = f.read(ctx.WORK_FILE_MAX)
+            except (OSError, UnicodeDecodeError):
+                pass
 
 
 def command(app, ag, fe, msg):
