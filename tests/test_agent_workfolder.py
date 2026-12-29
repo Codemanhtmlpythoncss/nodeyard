@@ -41,6 +41,12 @@ class WorkFolderTests(unittest.TestCase):
         self.assertEqual(os.stat(ag.work_root).st_mode & 0o777, 0o700)
         self.assertEqual(ag.work_dir("me", "../../etc"), os.path.join(os.path.dirname(a), "______etc"))
 
+    def test_work_folders_outlive_a_restart(self):
+        # the dashboard's service has a private /tmp that is emptied each start: the folders go with its saved state
+        state = tempfile.mkdtemp()
+        self.assertEqual(agentapi.work_root_for(SimpleNamespace(state_dir=state)), os.path.join(state, "ai-work"))
+        self.assertEqual(agentapi.work_root_for(SimpleNamespace(state_dir=os.path.join(state, "missing"))), agentapi.WORK_ROOT)
+
     def test_argv_passes_the_folder(self):
         ag = agents()
         ag._model = lambda target="split": ("http://127.0.0.1:1/v1", "", "m")

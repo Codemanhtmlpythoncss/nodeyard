@@ -49,7 +49,7 @@ IDLE_SECONDS = 20 * 60
 # Each chat's work folder (the "workfolder" skill): yardcode --workspace keeps every file path inside it. It outlives the
 # chat's helper (so the files are still there after an unload) and goes when the chat is cleared or deleted, or after
 # WORK_KEEP_SECONDS untouched. Limits match yardcode's (tools/base.py Context.check_room).
-WORK_ROOT = "/tmp/yardcode-dash-work"
+WORK_ROOT = "/tmp/yardcode-dash-work"   # (only where the dashboard's state folder can't be written: see work_root_for)
 WORK_KEEP_SECONDS = 3 * 24 * 3600
 WORK_ALL_MAX = 300 * 1000 * 1000     # every chat's folder together
 WORK_FILE_MAX = 1000000
@@ -281,6 +281,15 @@ def _same_paste(folder, ext, body):
     return ""
 
 
+def work_root_for(args):
+    """Where the chats' work folders go: next to the dashboard's saved state, so they outlive a restart (its service
+    has a private /tmp, emptied every time it starts, which took every chat's files with it), else WORK_ROOT."""
+    base = getattr(args, "state_dir", "") or "/var/lib/nodeyard/dashboard"
+    if os.path.isdir(base) and os.access(base, os.W_OK):
+        return os.path.join(base, "ai-work")
+    return WORK_ROOT
+
+
 class Agents:
     def __init__(self, ctx, args):
         self.ctx = ctx
@@ -288,7 +297,7 @@ class Agents:
         self.bin = find_yardcode()
         self.procs = {}
         self.lock = threading.Lock()
-        self.work_root = WORK_ROOT if not self.demo else os.path.join(WORK_ROOT, "demo-%d" % os.getpid())
+        self.work_root = work_root_for(args) if not self.demo else os.path.join(WORK_ROOT, "demo-%d" % os.getpid())
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def _reaper(self):
