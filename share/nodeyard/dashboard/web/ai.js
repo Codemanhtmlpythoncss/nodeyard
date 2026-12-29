@@ -121,14 +121,14 @@
   // ------------------------------------------------------------------ data
   let targetsRequest = null, ollamaRequest = null;
   async function loadTargets(force) {
-    if (!force && A.targets && Date.now() - A.targetsAt < 8000) return;
+    if (!force && A.targetsAt && Date.now() - A.targetsAt < 8000) return;
     if (targetsRequest) return targetsRequest;
     targetsRequest = (async () => {
       try {
         const r = await getJSON("/api/ai/targets");
         A.targets = r.ok ? r : { targets: [], error: r.error, can_run: false, recent: [] };
         A.targetsAt = Date.now();
-      } catch (e) { A.targetsAt = 0; }
+      } catch (e) { A.targetsAt = Date.now() - 5000; }   // (dashboard down: ask again in 3 s, not on every redraw)
       finally { targetsRequest = null; }
       if (S.view === "ai") U.queueRender();
     })();
