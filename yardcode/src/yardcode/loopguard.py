@@ -12,9 +12,14 @@ with identical rows. The guard looks at every call in one answer (one user messa
 
 A call "may change something" when its tool isn't read-only (Edit, Bash...). After such a call gives a new result,
 earlier results are no longer trusted, so reading a file after editing it is never refused.
+
+Edits that undo each other (A to B, then B back to A) each look new, so the guard also remembers the states a file
+has had in this answer: a change that puts it back to an earlier state gets a note, and after the second such change
+the file isn't changed again in this answer.
 """
 import hashlib
 import json
+import os
 import re
 
 PURE_KINDS = ("read", "net")   # tools that only look: running one twice changes nothing
@@ -61,6 +66,8 @@ class LoopGuard:
         self.refused_steps = 0   # model steps in which a call was refused
         self._refused_now = False
         self.repeats = {}        # tool name -> repeated calls, for the note to the user
+        self.files = {}          # path -> digests of the states the file has had in this answer
+        self.flips = {}          # path -> changes that put it back to an earlier state
 
     # ---- one call ---------------------------------------------------------------------------------------------
     def before(self, name, args, kind):
@@ -99,6 +106,37 @@ class LoopGuard:
             return ""   # (failures get their own nudge in Agent._exec)
         return ("\n[You have now made this exact call %d times and got the same result. You already have it: use it to do the next step, "
                 "or give your answer. Don't call it again.]" % s["same"])
+
+    # ---- files changed back and forth ----------------------------------------------------------------------------
+    FLIP_LIMIT = 2
+
+    def file_blocked(self, name, path):
+        """Before a change to PATH: the note the model gets when it has already undone its own changes to it FLIP_LIMIT
+        times in this answer (the call isn't run), else ""."""
+        n = self.flips.get(path, 0)
+        if n < self.FLIP_LIMIT:
+            return ""
+        self._count(name, refused=True)
+        return ("Not run: you have changed %s back to an earlier version %d times in this answer, so your edits cancel each "
+                "other out. It isn't changed again now. Give your answer: say what the file does now, and what (if anything) "
+                "is still wrong." % (os.path.basename(path), n))
+
+    def file_changed(self, name, path, before, after):
+        """After a call changed PATH from content digest BEFORE to AFTER. Returns a note when the file is now exactly as
+        it was earlier in this answer (the model is undoing its own edits), else ""."""
+        if not after or after == before:
+            return ""
+        states = self.files.setdefault(path, [])
+        if before and before not in states:
+            states.append(before)
+        if after not in states:
+            states.append(after)
+            return ""
+        self.flips[path] = self.flips.get(path, 0) + 1
+        self._count(name)
+        return ("\n[This change put %s back exactly as it was earlier in this answer: your edits are going back and forth "
+                "and cancel each other out. Stop changing it. If it already does what was asked, say so; if not, read it "
+                "once, make one final change, and answer.]" % os.path.basename(path))
 
     def reused_text(self, s):
         return ("(Same call as earlier in this answer, so it wasn't run again. Here is the result you already have:)\n%s\n"

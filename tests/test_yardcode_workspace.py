@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "yardcode" / "src"))
 
 from yardcode import agent, perms                        # noqa: E402
 from yardcode.client import Completion                   # noqa: E402
+from yardcode.loopguard import LoopGuard                 # noqa: E402
 from yardcode.tools.base import Context, ToolError       # noqa: E402
 from yardcode.tools.files import Edit, Read, Write       # noqa: E402
 from yardcode.tools.web import WebFetch                  # noqa: E402
@@ -269,6 +270,71 @@ class ServeTests(unittest.TestCase):
             self.assertEqual(len(Model.seen), 5)
         finally:
             chat.close()
+
+    def test_edits_going_back_and_forth_are_stopped(self):
+        # (what the real model did when told about a bug the code didn't have: 1 -> 2 -> 1 -> 2 ... ten times)
+        one, two = {"path": "app.js", "old_string": "a = 1", "new_string": "a = 2"}, {"path": "app.js", "old_string": "a = 2", "new_string": "a = 1"}
+        chat = Chat([{"Write": {"path": "app.js", "content": "a = 1\n"}}, {"Read": {"path": "app.js"}},
+                     {"Edit": one}, {"Edit": two}, {"Edit": one}, {"Edit": two}, "It already worked."])
+        try:
+            events = chat.say("fix the bug")
+        finally:
+            chat.close()
+        results = [e for e in events if e.get("type") == "tool_result"]
+        self.assertEqual([r["ok"] for r in results], [True, True, True, True, True, False])
+        self.assertNotIn("back exactly", results[2]["text"])
+        self.assertIn("back exactly as it was", results[3]["text"])    # the first undo: a note
+        self.assertIn("back exactly as it was", results[4]["text"])
+        self.assertIn("Not run", results[5]["text"])                   # the second: no more changes to it
+        with open(os.path.join(chat.ws, "app.js")) as f:
+            self.assertEqual(f.read(), "a = 2\n")
+
+    def test_guard_stop_gets_one_last_step_to_answer(self):
+        # (the real model, told about a bug the code didn't have: it saw the code was right but kept reading the file)
+        reads = [{"Read": {"path": "stats.js"}}] * 4
+        chat = Chat([{"Write": {"path": "stats.js", "content": "x = 0\n"}}] + reads + ["The code already returns 0 for []."])
+        try:
+            events = chat.say("average([]) gives NaN, fix it")
+        finally:
+            chat.close()
+        self.assertFalse([e for e in events if e.get("stop")], events)
+        self.assertIn("Stop using tools now", Model.seen[-1]["messages"][-1]["content"])
+        self.assertEqual(events[-1].get("text"), "The code already returns 0 for [].")
+
+    def test_tool_calls_after_the_last_step_note_are_not_run(self):
+        reads = [{"Read": {"path": "stats.js"}}] * 4
+        chat = Chat([{"Write": {"path": "stats.js", "content": "x = 0\n"}}] + reads + [{"Write": {"path": "stats.js", "content": "y\n"}}])
+        try:
+            events = chat.say("fix it")
+        finally:
+            chat.close()
+        stops = [e for e in events if e.get("stop") == "loop"]
+        self.assertEqual(len(stops), 1, events)
+        self.assertEqual(len([e for e in events if e.get("type") == "tool_result"]), 5)
+        with open(os.path.join(chat.ws, "stats.js")) as f:
+            self.assertEqual(f.read(), "x = 0\n")
+
+
+class FlipTests(unittest.TestCase):
+    def test_guard_notices_a_file_back_to_an_earlier_state(self):
+        g = LoopGuard()
+        self.assertEqual(g.file_changed("Edit", "/w/a.js", "A", "B"), "")
+        self.assertEqual(g.file_changed("Edit", "/w/a.js", "B", "C"), "")
+        self.assertIn("back exactly", g.file_changed("Edit", "/w/a.js", "C", "A"))
+        self.assertEqual(g.file_blocked("Edit", "/w/a.js"), "")
+        self.assertEqual(g.file_changed("Edit", "/w/a.js", "A", "A"), "")    # (no change: nothing to say)
+        self.assertEqual(g.file_changed("Edit", "/w/b.js", "", "X"), "")     # another file, new
+        self.assertIn("back exactly", g.file_changed("Edit", "/w/a.js", "A", "B"))
+        self.assertIn("Not run", g.file_blocked("Edit", "/w/a.js"))
+        self.assertEqual(g.file_blocked("Edit", "/w/b.js"), "")
+        g.reset()    # a new answer starts afresh
+        self.assertEqual(g.file_blocked("Edit", "/w/a.js"), "")
+        self.assertEqual(g.file_changed("Edit", "/w/a.js", "B", "A"), "")
+
+    def test_prompts_say_leave_working_code_alone(self):
+        self.assertIn("already does what's asked", agent.CHAT_SYSTEM)
+        self.assertIn("already does what's asked", agent.CHAT_SYSTEM_SMALL)
+        self.assertIn("no shell", agent.WORK_NOTE)
 
 
 if __name__ == "__main__":
