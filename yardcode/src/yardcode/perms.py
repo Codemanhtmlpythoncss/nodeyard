@@ -263,6 +263,18 @@ def command_rule_prefix(cmd):
 
 # ---- the decision ----------------------------------------------------------------------------------------------
 
+def not_a_web_address(url, workspace=False):
+    """Why WebFetch can't open URL (a file path, file://, another scheme), or "" when it is a web address."""
+    u = url.strip()
+    low = u.lower()
+    scheme = low.split(":", 1)[0] if re.match(r"^[a-z][a-z0-9+.-]*:", low) else ""
+    pathlike = u.startswith(("/", "~", "./", "../", "\\")) or bool(re.match(r"^[a-zA-Z]:[\\/]", u))
+    if not (scheme == "file" or pathlike or (scheme and scheme not in ("http", "https") and "//" in low[:len(scheme) + 3]) or scheme in ("data", "javascript", "about")):
+        return ""
+    where = "Read (it opens files in your work folder; use a plain name like app.js)" if workspace else "Read"
+    return "WebFetch only opens http and https web pages, not files. To open a file, use " + where
+
+
 class Decision:
     def __init__(self, action, reason="", suggest="", scope_hint="", risk=""):
         self.action = action          # allow | ask | deny
@@ -373,6 +385,14 @@ class Permissions:
             return Decision("deny", "blocked by your rule %s" % deny)
         if self.mode == "plan" and not tool.read_only and name not in PLAN_OK:
             return Decision("deny", "plan mode is read-only. Finish the plan and present it with ExitPlanMode; then changes can be made.")
+        if name == "WebFetch":
+            why = not_a_web_address(str(args.get("url", "")), bool(self.ctx.workspace))
+            if why:   # (no Allow card for what can't work anyway)
+                return Decision("deny", why)
+        if self.ctx.workspace and tool.kind in ("read", "edit") and name != "Memory" and spec and os.path.isabs(str(spec)):
+            if not self.ctx.in_work_folder(str(spec)):
+                return Decision("deny", "that path leads out of your work folder. Use a plain file name like app.js")
+            return Decision("allow", "your work folder")
         risk = ""
         if name == "Bash":
             parts, _ = split_command(spec or "")

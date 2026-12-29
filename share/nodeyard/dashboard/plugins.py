@@ -41,7 +41,7 @@ PLUGINS = [
     ("music", "Music", "Lets the dashboard AI read your liked songs, listening history and local library, and create playlists from those tracks.",
      ["dashboard", "dashboard chat"], "reads music; asks before saving an AI playlist", True, ["/api/music/"], ["music"]),
     ("files-code", "Python, files and shell", "Runs Python and edits files and runs commands in a work folder, as the terminal user (never root).",
-     ["dashboard chat"], "asks before every change", True, ["/api/ai/run-code"], ["python", "files"]),
+     ["dashboard chat"], "asks before every change", True, ["/api/ai/run-code"], ["python", "files", "workfolder"]),
     ("terminal", "Terminals", "Interactive shells on this server (as the terminal user), on every cluster node through Kubernetes "
      "(as that user or root) and on Tailscale devices over SSH, over Tailscale or your own network only.",
      ["dashboard", "Mac app"], "full shell (you type every command; node shells can be root)", True, ["/api/term/"], []),

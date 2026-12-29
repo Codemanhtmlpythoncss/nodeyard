@@ -195,6 +195,7 @@ class Write(Tool):
                 old = "\n".join(read_lines(path)[0])
             except ToolError:
                 old = ""
+        ctx.check_room(path, content)
         if ctx.checkpoint:
             ctx.checkpoint(path)
         util.atomic_write(path, content)
@@ -254,6 +255,7 @@ class Edit(Tool):
         if os.path.exists(path):
             check_fresh(ctx, path)
         path, old_text, new_text, n = self._new_text(args, ctx)
+        ctx.check_room(path, new_text)
         if ctx.checkpoint:
             ctx.checkpoint(path)
         util.atomic_write(path, new_text)
@@ -308,6 +310,7 @@ class MultiEdit(Edit):
         if os.path.exists(path):
             check_fresh(ctx, path)
         path, old_text, new_text, n = self._new_text(args, ctx)
+        ctx.check_room(path, new_text)
         if ctx.checkpoint:
             ctx.checkpoint(path)
         util.atomic_write(path, new_text)

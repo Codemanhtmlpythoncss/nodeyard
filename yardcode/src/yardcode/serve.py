@@ -136,8 +136,12 @@ class JsonFrontend(Frontend):
         if result.diff:
             from .ui import strip_ansi
             d = {"lines": [strip_ansi(l) for l in result.diff[0][:80]], "adds": result.diff[1], "dels": result.diff[2]}
-        self.emit({"type": "tool_result", "id": call_id, "name": name, "ok": not result.error, "summary": result.summary,
-                   "text": result.text[:6000], "preview": result.preview[:6], "diff": d, "depth": depth})
+        ev = {"type": "tool_result", "id": call_id, "name": name, "ok": not result.error, "summary": result.summary,
+              "text": result.text[:6000], "preview": result.preview[:6], "diff": d, "depth": depth}
+        f = result.meta.get("file")
+        if f:
+            ev["file"] = f   # a file it wrote in the work folder (the app can offer it as a download)
+        self.emit(ev)
 
     def request_permission(self, tool, args, decision, summary):
         diff = None
@@ -216,12 +220,18 @@ def make_emitter(stream=None):
     return emit
 
 
+# With a work folder (--workspace) these run here, on files in that folder only.
+WORKSPACE_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "LS", "Glob", "Grep"}
+
+
 def _remote_setup(ag, remote):
-    if not remote:
+    ws = getattr(ag.ctx, "workspace", None)
+    if not remote and not ws:
         return
-    ag.ctx.remote_tools = set(remote)
-    for name in list(ag.tools):
-        if name in LOCAL_TOOLS and name not in remote:
+    if remote:
+        ag.ctx.remote_tools = set(remote)
+    for name in list(ag.tools):   # nothing that runs code or touches files outside the work folder runs on this machine
+        if name in LOCAL_TOOLS and name not in remote and not (ws and name in WORKSPACE_TOOLS and name not in remote):
             del ag.tools[name]
 
 

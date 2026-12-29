@@ -5,10 +5,14 @@ Each chat gets its own `yardcode --serve-json` process (JSON lines in and out, s
 read the signed-in user's local Nodeyard music data; playlist writes ask first. Code and file tools run on the computer
 of the person using the chat, through nodeyard-bridge. Every change asks first (a card with Allow / Deny in the chat).
 """
+import hashlib
 import json
 import os
 import queue
+import re
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -30,6 +34,8 @@ PLUGINS = [
     ("calculator", "Calculator", "Exact maths instead of guessing", ["Calculator"], False),
     ("tasks", "Task list", "Keeps a visible to-do list for bigger jobs", ["TodoWrite"], False),
     ("music", "Music", "Reads your liked songs and listening history and can create playlists from your own music", ["MusicLibrary", "CreateMusicPlaylist"], False),
+    ("workfolder", "Work folder", "Makes, reads and edits files in its own folder for this chat, on this server (not your computer)",
+     ["Read", "Write", "Edit", "LS", "Glob", "Grep"], False),
     ("python", "Code interpreter", "Runs Python the AI writes on your computer, like a notebook (asks you first)", ["Python"], True),
     ("files", "Files and shell", "Reads and edits files and runs commands on your computer (asks you first)", ["Read", "Write", "Edit", "LS", "Glob", "Grep", "Bash"], True),
 ]
@@ -40,6 +46,23 @@ PERM_KEY = "ai_permissions"
 PERM_MODES = {"ask": "default", "auto": "acceptEdits", "all": "bypassPermissions"}
 MAX_PROCS = 3
 IDLE_SECONDS = 20 * 60
+# Each chat's work folder (the "workfolder" skill): yardcode --workspace keeps every file path inside it. It outlives the
+# chat's helper (so the files are still there after an unload) and goes when the chat is cleared or deleted, or after
+# WORK_KEEP_SECONDS untouched. Limits match yardcode's (tools/base.py Context.check_room).
+WORK_ROOT = "/tmp/yardcode-dash-work"
+WORK_KEEP_SECONDS = 3 * 24 * 3600
+WORK_ALL_MAX = 300 * 1000 * 1000     # every chat's folder together
+WORK_FILE_MAX = 1000000
+WORK_TOTAL_MAX = 20000000
+WORK_FILES_MAX = 200
+PASTE_LINES, PASTE_CHARS = 30, 1500  # pasted code at least this big is also saved as a file
+FILE_TAG = re.compile(r'<file path="([^"\n]{1,240})">\n(.*?)\n?</file>', re.S)   # how web/ai.js sends an attached file (apiContent)
+FENCE = re.compile(r"(?m)^```([A-Za-z0-9_+#.-]*)[^\n]*\n(.*?)\n```[ \t]*$", re.S)
+EXT = {"js": "js", "javascript": "js", "node": "js", "jsx": "jsx", "ts": "ts", "typescript": "ts", "tsx": "tsx", "py": "py", "python": "py",
+       "html": "html", "css": "css", "json": "json", "sh": "sh", "bash": "sh", "shell": "sh", "zsh": "sh", "c": "c", "h": "h", "cpp": "cpp",
+       "c++": "cpp", "cs": "cs", "csharp": "cs", "java": "java", "kotlin": "kt", "go": "go", "rust": "rs", "rs": "rs", "ruby": "rb", "rb": "rb",
+       "php": "php", "swift": "swift", "lua": "lua", "sql": "sql", "yaml": "yml", "yml": "yml", "toml": "toml", "xml": "xml", "md": "md",
+       "markdown": "md", "ini": "ini", "csv": "csv", "r": "r"}
 
 
 def find_yardcode():
@@ -100,6 +123,89 @@ class Proc:
             pass
 
 
+def _safe_name(name, fallback="file.txt"):
+    """A plain file name for the work folder: no folders, no dots in front, nothing odd."""
+    base = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    base = re.sub(r"[^A-Za-z0-9._ +-]", "_", base).strip(" .")[:120]
+    return base or fallback
+
+
+def _folder_stats(d):
+    total, count = 0, 0
+    for root, _dirs, files in os.walk(d):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                continue
+            count += 1
+    return total, count
+
+
+def save_pasted(folder, text):
+    """Attached files and big pasted code blocks in TEXT, saved in the chat's work folder so the AI can open and edit
+    them by name. Returns the names saved (the message tells the AI)."""
+    saved, total, count = [], None, 0
+
+    def put(name, body):
+        nonlocal total, count
+        data = body.encode("utf-8", "replace")
+        if total is None:
+            total, count = _folder_stats(folder)
+        full = os.path.join(folder, name)
+        if len(data) > WORK_FILE_MAX or total + len(data) > WORK_TOTAL_MAX or (count >= WORK_FILES_MAX and not os.path.exists(full)):
+            return
+        if os.path.islink(full):
+            return
+        tmp = full + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, full)
+        total += len(data)
+        count += 1
+        saved.append(name)
+
+    for m in FILE_TAG.finditer(text):
+        if m.group(2).startswith("(not kept by the browser"):
+            continue
+        put(_safe_name(m.group(1)), m.group(2) + "\n")
+    rest = FILE_TAG.sub("", text)
+    n = 1
+    for m in FENCE.finditer(rest):
+        body = m.group(2)
+        if body.count("\n") + 1 < PASTE_LINES and len(body) < PASTE_CHARS:
+            continue
+        ext = EXT.get(m.group(1).lower(), "txt")
+        same = _same_paste(folder, ext, body + "\n")
+        if same:   # (the same message again, say a retry: no second copy)
+            saved.append(same)
+            continue
+        while os.path.exists(os.path.join(folder, "pasted-%d.%s" % (n, ext))):
+            n += 1
+        put("pasted-%d.%s" % (n, ext), body + "\n")
+        n += 1
+    return saved
+
+
+def _same_paste(folder, ext, body):
+    """The name of a pasted-N.EXT already holding exactly BODY, if there is one."""
+    want = body.encode("utf-8", "replace")
+    try:
+        names = [x for x in os.listdir(folder) if re.match(r"^pasted-\d+\.%s$" % re.escape(ext), x)]
+    except OSError:
+        return ""
+    for x in sorted(names):
+        full = os.path.join(folder, x)
+        try:
+            if os.path.isfile(full) and not os.path.islink(full) and os.path.getsize(full) == len(want):
+                with open(full, "rb") as f:
+                    if f.read() == want:
+                        return x
+        except OSError:
+            continue
+    return ""
+
+
 class Agents:
     def __init__(self, ctx, args):
         self.ctx = ctx
@@ -107,9 +213,11 @@ class Agents:
         self.bin = find_yardcode()
         self.procs = {}
         self.lock = threading.Lock()
+        self.work_root = WORK_ROOT if not self.demo else os.path.join(WORK_ROOT, "demo-%d" % os.getpid())
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def _reaper(self):
+        n = 0
         while True:
             time.sleep(60)
             now = time.time()
@@ -119,6 +227,89 @@ class Agents:
                         self._cancel_jobs(pr)
                         pr.stop()
                         self.procs.pop(cid, None)
+            n += 1
+            if n % 10 == 1:
+                try:
+                    self._sweep_work(now)
+                except Exception:   # (never let a sweep stop the reaper)
+                    pass
+
+    # ---- work folders ------------------------------------------------------------------------------------------
+    def _root(self):
+        """WORK_ROOT, made by this user and only readable by it (a folder someone else made there is refused)."""
+        os.makedirs(self.work_root, mode=0o700, exist_ok=True)
+        st = os.lstat(self.work_root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            raise AgentError("The AI's work folder %s isn't safe to use (made by someone else)." % self.work_root, 500)
+        if st.st_mode & 0o077:
+            os.chmod(self.work_root, 0o700)
+        return self.work_root
+
+    def work_dir(self, owner, cid, create=True):
+        """This chat's work folder: one per user (a hash of their sign-in) and chat."""
+        who = hashlib.sha256(str(owner).encode()).hexdigest()[:16]
+        chat = re.sub(r"[^A-Za-z0-9_-]", "_", str(cid))[:64] or "chat"
+        d = os.path.join(self._root() if create else self.work_root, who, chat)
+        if create:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        return d
+
+    def _sweep_work(self, now):
+        """Drop work folders untouched for WORK_KEEP_SECONDS, then the oldest while all of them take more than WORK_ALL_MAX."""
+        if not os.path.isdir(self.work_root):
+            return
+        with self.lock:
+            live = [pr for pr in self.procs.values() if pr.alive]
+        busy = {os.path.realpath(getattr(pr, "work", "") or "") for pr in live}
+        found = []
+        for who in os.listdir(self.work_root):
+            wd = os.path.join(self.work_root, who)
+            if os.path.islink(wd) or not os.path.isdir(wd):
+                continue
+            chats = os.listdir(wd)
+            for chat in chats:
+                d = os.path.join(wd, chat)
+                if os.path.islink(d) or not os.path.isdir(d):
+                    continue
+                newest, size = os.path.getmtime(d), 0
+                for root, _dirs, files in os.walk(d):
+                    for f in files:
+                        try:
+                            st = os.lstat(os.path.join(root, f))
+                        except OSError:
+                            continue
+                        newest, size = max(newest, st.st_mtime), size + st.st_size
+                found.append((newest, size, d))
+            if not chats:
+                try:
+                    os.rmdir(wd)
+                except OSError:
+                    pass
+        found.sort()
+        total = sum(x[1] for x in found)
+        for newest, size, d in found:
+            if os.path.realpath(d) in busy:
+                continue
+            if now - newest > WORK_KEEP_SECONDS or total > WORK_ALL_MAX:
+                shutil.rmtree(d, ignore_errors=True)
+                total -= size
+
+    def file(self, h, q):
+        """GET /api/ai/agent/file?chat=ID&path=NAME: a file from this user's chat work folder, as a download."""
+        cid = str((q.get("chat") or [""])[0])[:64]
+        rel = str((q.get("path") or [""])[0])[:400]
+        owner = h._token() or "local"
+        if not cid or not rel:
+            return h._json({"ok": False, "error": "Say which chat and file."}, 400)
+        d = os.path.realpath(self.work_dir(owner, cid, create=False))
+        full = os.path.realpath(os.path.join(d, rel.lstrip("/")))
+        if not full.startswith(d + os.sep) or not os.path.isfile(full):
+            return h._json({"ok": False, "error": "No such file in this chat's work folder."}, 404)
+        with open(full, "rb") as f:
+            data = f.read(WORK_FILE_MAX * 5)
+        name = _safe_name(os.path.basename(full)).replace('"', "_")
+        h._send(200, data, "application/octet-stream", {"Content-Disposition": 'attachment; filename="%s"' % name, "Cache-Control": "no-store",
+                                                         "X-Content-Type-Options": "nosniff"})
 
     def _cancel_jobs(self, pr):
         self._cancel_chat_jobs(pr.owner, getattr(pr, "chat_id", ""))
@@ -195,11 +386,15 @@ class Agents:
             selected = [p for p in selected if p not in aisearch.SEARCH_PLUGINS]
             available = {k: (v if k not in aisearch.SEARCH_PLUGINS else dict(v, available=False)) for k, v in available.items()}
         if body.get("auto_skills") is True:
-            return [pid for pid, info in available.items() if info["available"]]
-        for pid in selected:
-            if not available[pid]["available"]:
-                raise AgentError("%s: %s." % (available[pid]["label"], available[pid]["why"]), 403)
-        return [pid for pid in selected if available[pid]["available"]]
+            out = [pid for pid, info in available.items() if info["available"]]
+        else:
+            for pid in selected:
+                if not available[pid]["available"]:
+                    raise AgentError("%s: %s." % (available[pid]["label"], available[pid]["why"]), 403)
+            out = [pid for pid in selected if available[pid]["available"]]
+        if "files" in out and "workfolder" in out:   # (the same tools: on the connected computer wins)
+            out.remove("workfolder")
+        return out
 
     # ---- processes ----------------------------------------------------------------------------------------
     def _model(self, target="split"):
@@ -213,7 +408,7 @@ class Agents:
         key = (headers.get("Authorization") or "").replace("Bearer ", "", 1).strip()
         return "http://%s:%d/v1" % (host, port), key, model
 
-    def _argv(self, plugins, max_tokens, target="split", music_cookie=""):
+    def _argv(self, plugins, max_tokens, target="split", music_cookie="", work=""):
         tools = sorted({t for p in plugins for t in BY_ID[p][3]})
         base, key, model = self._model(target)
         remote_tools = sorted({t for p in plugins if BY_ID[p][4] for t in BY_ID[p][3]})
@@ -234,10 +429,19 @@ class Agents:
                "--permission-mode", PERM_MODES[self.perm_mode()], "--no-color"]
         if remote_tools:
             cmd += ["--remote-tools", ",".join(remote_tools)]
+        notes = []
         no_search = not any(p in aisearch.SEARCH_PLUGINS for p in plugins)
         if no_search:   # (web search off, or this chat doesn't use it: say so, and refuse the tools if asked anyway)
-            cmd += ["--disallowedTools", " ".join(aisearch.SEARCH_TOOLS), "--append-system-prompt", aisearch.NOTE]
-        cmd += ["--cwd", "/tmp"]
+            cmd += ["--disallowedTools", " ".join(aisearch.SEARCH_TOOLS)]
+            notes.append(aisearch.NOTE)
+        if work:
+            cmd += ["--workspace", work, "--cwd", work]
+            if "python" in plugins:
+                notes.append("Python runs on the user's computer, so it can't open files in your work folder: put the code itself in the Python call.")
+        else:
+            cmd += ["--cwd", "/tmp"]
+        if notes:
+            cmd += ["--append-system-prompt", "\n".join(notes)]
         return cmd, env
 
     def get(self, h, cid, plugins, max_tokens, create=True, target="split", music_cookie=""):
@@ -256,11 +460,14 @@ class Agents:
                     raise AgentError("%d AI helpers are busy already. Close a chat or wait." % MAX_PROCS, 429)
                 if self.demo:
                     pr = DemoProc(owner, sig, self.ctx.ai.cut_off)
+                    pr.work = self.work_dir(owner, cid) if "workfolder" in plugins else ""
                 else:
                     if not self.bin:
                         raise AgentError("yardcode isn't installed next to nodeyard on this server.", 501)
-                    argv, env = self._argv(plugins, max_tokens, target, music_cookie)
+                    work = self.work_dir(owner, cid) if "workfolder" in plugins else ""
+                    argv, env = self._argv(plugins, max_tokens, target, music_cookie, work)
                     pr = Proc(owner, sig, argv, env)
+                    pr.work = work
                 pr.chat_id = cid
                 self.procs[cid] = pr
             return pr, owner
@@ -300,6 +507,13 @@ class Agents:
                              music_cookie=h.headers.get("Cookie", "") if "music" in plugins else "")
         except AgentError as e:
             return h._json({"ok": False, "error": str(e)}, e.code)
+        if "workfolder" in plugins:
+            try:
+                names = save_pasted(self.work_dir(owner, cid), text)
+            except (OSError, AgentError):
+                names = []
+            if names:
+                text += "\n\n[Also saved in your work folder: %s. Open %s by name to work on it.]" % (", ".join(names), "it" if len(names) == 1 else "them")
         fresh = not getattr(pr, "started", False)
         pr.started = True
         history = body.get("history")
@@ -504,6 +718,8 @@ class Agents:
                 self.procs.pop(cid, None)
         if pr is not None and pr.owner == owner:
             pr.stop()
+        if body.get("forget") is True:   # the chat was cleared or deleted: its work folder goes too
+            shutil.rmtree(self.work_dir(owner, cid, create=False), ignore_errors=True)
         h._json({"ok": True})
 
 
@@ -552,6 +768,8 @@ class DemoProc:
             return self._loop_demo()
         if "slow" in text.lower():
             return self._slow_demo(text)
+        if getattr(self, "work", "") and "file" in text.lower():
+            return self._file_demo()
         if "web" in plugins_in(self.signature):
             e(type="text", delta="I'll look that up. ")
             e(type="text_end")
@@ -604,6 +822,24 @@ class DemoProc:
         e(type="done", text="")
 
 
+    def _file_demo(self):
+        """Writes a small file in the chat's work folder (as yardcode --workspace does) and fixes a bug in it."""
+        e = self.emit
+        path = os.path.join(self.work, "app.js")
+        with open(path, "w") as f:
+            f.write("function total(xs) {\n  let t = 0;\n  for (let i = 0; i <= xs.length; i++) t += xs[i];\n  return t;\n}\n")
+        e(type="tool_use", id="w1", name="Write", summary="Write(app.js)", input={"path": "app.js"}, depth=0)
+        e(type="tool_result", id="w1", name="Write", ok=True, summary="Created app.js (5 lines)", text="Created app.js (5 lines).", preview=[], diff=None, depth=0, file="app.js")
+        with open(path, "w") as f:
+            f.write("function total(xs) {\n  let t = 0;\n  for (let i = 0; i < xs.length; i++) t += xs[i];\n  return t;\n}\n")
+        e(type="tool_use", id="w2", name="Edit", summary="Edit(app.js)", input={"path": "app.js"}, depth=0)
+        e(type="tool_result", id="w2", name="Edit", ok=True, summary="Updated app.js with 1 addition and 1 removal", text="Edited app.js (1 replacement).",
+          preview=[], diff={"lines": ["-  for (let i = 0; i <= xs.length; i++) t += xs[i];", "+  for (let i = 0; i < xs.length; i++) t += xs[i];"], "adds": 1, "dels": 1}, depth=0, file="app.js")
+        e(type="text", delta="I wrote `app.js` and fixed the off-by-one bug: the loop now stops at `i < xs.length`.")
+        e(type="text_end")
+        e(type="usage", prompt=700, completion=40, tok_s=9.0, seconds=4.0, context={"used": 740, "window": 8192, "pct": 9}, read=700, cached=0)
+        e(type="done", text="demo")
+
     def _slow_demo(self, text):
         """A few slow steps, so a message can be queued or sent now while it works (what yardcode's Agent.add_message does)."""
         e = self.emit
@@ -646,6 +882,7 @@ def register(ctx, args):
 
     ctx.get_routes["/api/ai/plugins"] = plugins
     ctx.get_routes["/api/ai/agent/loaded"] = lambda h, q: h._json({"ok": True, "chats": ag.loaded(h), "max": MAX_PROCS})
+    ctx.get_routes["/api/ai/agent/file"] = ag.file
 
     def permissions(h, body):
         try:

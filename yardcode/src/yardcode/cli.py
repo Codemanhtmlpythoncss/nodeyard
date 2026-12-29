@@ -68,6 +68,7 @@ def build_parser():
     p.add_argument("--no-color", action="store_true", help="plain text, no colours")
     p.add_argument("--no-session", action="store_true", help="don't save this conversation")
     p.add_argument("--cwd", help="work in this folder")
+    p.add_argument("--workspace", help="a work folder: every file path goes inside it and nothing outside it can be read or changed")
     p.add_argument("--serve-json", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--remote-tools", default="", help=argparse.SUPPRESS)   # with --serve-json: these tools run on the client's computer
     p.add_argument("-V", "--version", action="store_true", help="show the version")
@@ -96,6 +97,8 @@ def overrides_from(a):
         o["max_tokens"] = 0 if str(a.max_tokens).lower() in ("none", "no", "0", "unlimited") else int(a.max_tokens)
     if a.add_dir:
         o["additional_dirs"] = a.add_dir
+    if a.workspace:
+        o["workspace"] = os.path.abspath(os.path.expanduser(a.workspace))
     if a.serve_json:   # an app's chat: plain assistant, not "yardcode in your terminal"
         o["persona"] = "chat"
     if a.system_prompt:
@@ -118,6 +121,14 @@ def main(argv=None):
     if a.version:
         print("yardcode %s" % __version__)
         return 0
+    if a.workspace:
+        a.workspace = os.path.abspath(os.path.expanduser(a.workspace))
+        try:
+            os.makedirs(a.workspace, mode=0o700, exist_ok=True)
+        except OSError as e:
+            print("yardcode: can't make the work folder %s: %s" % (a.workspace, e), file=sys.stderr)
+            return 2
+        a.cwd = a.cwd or a.workspace
     if a.cwd:
         try:
             os.chdir(a.cwd)

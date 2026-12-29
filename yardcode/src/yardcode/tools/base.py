@@ -37,17 +37,90 @@ class Context:
         self.modelapi = None
         self.depth = 0              # 0 = the main agent, 1+ = a sub-agent
         self.abort = None           # threading.Event set when the user interrupts
+        # A work folder (--workspace, the dashboard's chats): every file path lands inside it, whatever the model writes.
+        self.workspace, self.workspace_names = None, []
+        ws = settings.get("workspace")
+        if ws:
+            ws = os.path.abspath(os.path.expanduser(str(ws)))
+            os.makedirs(ws, mode=0o700, exist_ok=True)
+            self.workspace = os.path.realpath(ws)
+            self.workspace_names = sorted({ws, self.workspace}, key=len, reverse=True)
 
     def resolve(self, path):
+        if self.workspace:
+            return self.in_workspace(path)
         path = os.path.expanduser(str(path or ""))
         if not os.path.isabs(path):
             path = os.path.join(self.cwd, path)
         return os.path.normpath(path)
 
+    # Where models put scratch files on other machines: those paths mean the work folder here.
+    SCRATCH_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/mnt/data", "/workspace", "/home/user")
+
+    def in_workspace(self, path):
+        """PATH as a file in the work folder: file:// is dropped, /tmp/x, ~/x and the folder's own path all map to it,
+        any other absolute path is taken as a name inside it, and .. can't climb out. Never raises: a bad path just
+        names a file that isn't there."""
+        p = str(path or "").strip()
+        if p[:7].lower() == "file://":
+            p = p[7:]
+            if p[:1] != "/":            # file://host/path
+                p = "/" + p.split("/", 1)[-1] if "/" in p else ""
+        if p == "~" or p.startswith("~/"):
+            p = p[2:]
+        elif p.startswith("~"):         # ~user/x
+            p = p[1:].split("/", 1)[-1] if "/" in p else ""
+        elif os.path.isabs(p):
+            n = os.path.normpath(p)
+            for root in self.workspace_names + [os.path.realpath(self.cwd), os.path.expanduser("~")] + list(self.SCRATCH_ROOTS):
+                root = root.rstrip("/")
+                if root and (n == root or n.startswith(root + "/")):
+                    n = n[len(root):]
+                    break
+            p = n
+        rel = os.path.normpath("/" + p).lstrip("/")
+        return self.workspace if rel in ("", ".") else os.path.join(self.workspace, rel)
+
+    def in_work_folder(self, path):
+        """True when PATH really is in the work folder (links followed)."""
+        if not self.workspace:
+            return False
+        p = os.path.realpath(path)
+        return p == self.workspace or p.startswith(self.workspace + os.sep)
+
+    WORK_FILE_MAX = 1000000      # one file
+    WORK_TOTAL_MAX = 20000000    # the whole folder
+    WORK_FILES_MAX = 200
+
+    def check_room(self, path, new_text):
+        """Before a write in the work folder: refuse files and folders that grow too big (a model in a loop could fill the disk)."""
+        if not self.workspace:
+            return
+        size = len(new_text.encode("utf-8", "replace"))
+        if size > self.WORK_FILE_MAX:
+            raise ToolError("That file would be %s; files in the work folder can be up to %s. Make it smaller or split it."
+                            % (util.human_bytes(size), util.human_bytes(self.WORK_FILE_MAX)))
+        total, count, target = 0, 0, os.path.realpath(path)
+        for root, _dirs, files in os.walk(self.workspace):
+            for f in files:
+                fp = os.path.join(root, f)
+                if fp == target:
+                    continue
+                try:
+                    total += os.lstat(fp).st_size
+                except OSError:
+                    continue
+                count += 1
+        if total + size > self.WORK_TOTAL_MAX:
+            raise ToolError("The work folder is full (%s of %s). Ask the user to start a new chat, or overwrite a file you don't need."
+                            % (util.human_bytes(total), util.human_bytes(self.WORK_TOTAL_MAX)))
+        if count >= self.WORK_FILES_MAX and not os.path.exists(path):
+            raise ToolError("The work folder already has %d files, the most it holds. Overwrite one you don't need." % count)
+
     def inside(self, path):
         """True when PATH is in the working directory or an added directory."""
         p = os.path.realpath(path)
-        for root in [self.cwd] + self.extra_dirs:
+        for root in [self.cwd] + self.extra_dirs + ([self.workspace] if self.workspace else []):
             r = os.path.realpath(root)
             if p == r or p.startswith(r + os.sep):
                 return True
