@@ -97,6 +97,23 @@ class WorkFolderTests(unittest.TestCase):
         flat = "\n".join(l.strip() for l in code.split("\n"))        # (pasted with the indentation lost)
         self.assertEqual(agentapi.split_pasted_code("fix this:\n" + flat), (flat, ""))
 
+    def test_code_that_lost_its_indentation_is_indented(self):
+        d = tempfile.mkdtemp()
+        code = "(function () {\n  'use strict';\n" + "".join(
+            "  function f%d(a) {\n    if (a) {\n      return a + %d;\n    }\n  }\n" % (i, i) for i in range(6)) + "})();"
+        flat = "\n".join(l.strip() for l in code.split("\n"))
+        got = agentapi.save_pasted(d, "edit this js file to add a reset : " + flat + "\n\nthanks!")
+        self.assertEqual(got, ["pasted-1.js"])
+        with open(os.path.join(d, "pasted-1.js")) as f:
+            self.assertEqual(f.read(), code + "\n")
+        self.assertEqual(got.text, "edit this js file to add a reset : " + code + "\n\nthanks!")   # what the AI sees matches the file
+        self.assertIn("no indentation", got.notes[0])
+        py = "import os\n" + "".join("def f%d(x):\nif x:\nreturn %d\n" % (i, i) for i in range(12))
+        got = agentapi.save_pasted(d, "fix this:\n```python\n" + py + "\n```")
+        self.assertEqual(got.text, "fix this:\n```python\n" + py + "\n```")   # (Python can't be guessed: only a note)
+        self.assertIn("Python needs it", got.notes[0])
+        self.assertEqual(agentapi.save_pasted(d, "fix this:\n```js\n" + code + "\n```").notes, [])
+
     def test_prose_and_logs_are_not_taken_for_code(self):
         essay = "\n".join("This is sentence number %d of a long story about a dog who liked walks." % i for i in range(40))
         log = "\n".join("2026-12-29 10:%02d:00 INFO request served in %d ms from node debian-1" % (i, i * 3) for i in range(40))

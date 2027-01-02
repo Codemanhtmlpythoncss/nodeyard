@@ -19,6 +19,7 @@ import threading
 import time
 
 import aisearch
+import reindent
 import turns
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -142,10 +143,17 @@ def _folder_stats(d):
     return total, count
 
 
+class Pasted(list):
+    """The names save_pasted saved (a list), with .text: the message, with code that came with no indentation at all
+    indented (the AI edits what it sees in the message, so the two must match), and .notes: what to tell the user."""
+    text, notes = "", ()
+
+
 def save_pasted(folder, text):
     """Attached files and big pasted code blocks in TEXT, saved in the chat's work folder so the AI can open and edit
-    them by name. Returns the names saved (the message tells the AI)."""
-    saved, total, count = [], None, 0
+    them by name. Returns the names saved (the message tells the AI), as a Pasted."""
+    saved, total, count = Pasted(), None, 0
+    saved.text, saved.notes = text, []
 
     def put(name, body):
         nonlocal total, count
@@ -180,6 +188,18 @@ def save_pasted(folder, text):
         if body.count("\n") + 1 < PASTE_LINES and len(body) < PASTE_CHARS:
             continue
         ext = ext or _guess_ext(rest, body)
+        fixed = reindent.reindent(body, ext)
+        if fixed is not None and body in saved.text:
+            # it lost its indentation on the way (copied from somewhere that trims every line): the AI would keep
+            # the file as flat as it came, so it gets it indented
+            saved.text = saved.text.replace(body, fixed, 1)
+            body = fixed
+            saved.notes.append("Your pasted code came with no indentation (it was lost when it was copied), so the "
+                               "dashboard indented it before the AI saw it.")
+        elif ext == "py" and reindent.flat(body, braces=False) and re.search(r"(?m):\s*$", body):
+            saved.notes.append("Your pasted Python came with no indentation (it was lost when it was copied), and "
+                               "Python needs it to run. Copy it again from the original file, or attach the file with "
+                               "the paper clip.")
         same = _same_paste(folder, ext, body + "\n")
         if same:   # (the same message again, say a retry: no second copy)
             saved.append(same)
@@ -193,6 +213,7 @@ def save_pasted(folder, text):
 
 # Code pasted with no ``` around it ("edit this file: /* ... */"): where it starts, and which lines look like code.
 CODE_START = re.compile(r"(?:/\*|//|#!|#include\b|import\s|from\s+\S+\s+import\b|export\s|(?:async\s+)?function\b|(?:var|let|const)\s+[\w{\[]|"
+                        r"\(\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>)|"
                         r"class\s+\w|def\s+\w|package\s+\w|using\s+\w|public\s|<\?php|<!DOCTYPE|<html|<script|<\?xml|\"use strict\"|'use strict')", re.I)
 CODE_MARK = re.compile(r"[{};]|\w\(.*\)|\s=\s|=>|==|^\s*[*#@}\])]|^\s*(?:return|if|else|elif|for|while|try|catch|except|switch|case|"
                        r"pass|break|continue|print|echo|end|fi|done)\b|[,:(\[`]\s*$")
@@ -597,8 +618,10 @@ class Agents:
                 names = save_pasted(self.work_dir(owner, cid), text)
             except (OSError, AgentError):
                 names = []
+            text = getattr(names, "text", "") or text
             if names:
                 text += "\n\n" + paste_note(names)
+        notes = list(getattr(names, "notes", ()))
         fresh = not getattr(pr, "started", False)
         pr.started = True
         history = body.get("history")
@@ -625,14 +648,14 @@ class Agents:
             if turn is None:
                 return h._json({"ok": False, "error": "That answer id is taken."}, 409)
             pr.busy, pr.turn = True, turn
-        threading.Thread(target=self._work, args=(pr, turn, text, target, names), name="agent-" + tid[:8], daemon=True).start()
+        threading.Thread(target=self._work, args=(pr, turn, text, target, list(names), notes), name="agent-" + tid[:8], daemon=True).start()
         try:
             turns.send_headers(h, turn)
         except OSError:
             return
         turn.follow(h, 0)
 
-    def _work(self, pr, turn, text, target, seen=()):
+    def _work(self, pr, turn, text, target, seen=(), notes=()):
         """One turn of the chat's agent, into a Turn (turns.py): it carries on if the page's connection drops, and the
         page picks up the events it missed when it reconnects."""
         lifecycle = getattr(self.ctx, "lifecycle", None)
@@ -651,6 +674,8 @@ class Agents:
             while not pr.q.empty():   # leftovers of an interrupted turn
                 pr.q.get_nowait()
             pr.send({"type": "user", "text": text, "seen": list(seen)})   # (files in the message: they count as read)
+            for note in notes:   # (what the dashboard did to the message on the way: shown under the answer)
+                turn.push({"type": "warn", "text": note})
             while True:
                 try:
                     ev = pr.q.get(timeout=15)

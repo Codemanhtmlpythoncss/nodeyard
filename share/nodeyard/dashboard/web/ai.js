@@ -108,7 +108,7 @@
   A.cur = store.get("chat.cur", "") || (A.chats[0] && A.chats[0].id) || "";
   const saveChats = () => {
     // attached files are kept too; if that doesn't fit in the browser's storage, only their names are
-    const pack = (keep) => JSON.stringify(A.chats.slice(0, 30).map((c) => Object.assign({}, c, { messages: c.messages.slice(-200).map((m) => ({ role: m.role, content: m.content, meta: m.meta, thinking: m.thinking, error: m.error || undefined, cut: m.cut || undefined, agent: m.agent || undefined,
+    const pack = (keep) => JSON.stringify(A.chats.slice(0, 30).map((c) => Object.assign({}, c, { messages: c.messages.slice(-200).map((m) => ({ role: m.role, content: m.content, meta: m.meta, ctxTok: m.ctxTok || undefined, thinking: m.thinking, error: m.error || undefined, cut: m.cut || undefined, agent: m.agent || undefined, workFiles: m.agent && workFiles(m).length ? workFiles(m) : undefined,
       // an answer still being written (or lost on the way) can be picked up again after a reload
       // (replayed from the start: what was shown may be a little ahead of the last event number noted)
       lost: m.pending && m.turn && m.turn.id ? { id: m.turn.id, seq: 0, boot: m.turn.boot, url: m.agent ? "/api/ai/agent" : "/api/ai/chat" } : m.lost || undefined,
@@ -377,7 +377,7 @@
     const run = RUNNABLE[(lang || "").toLowerCase()], c = curChat(), m = c && mi != null && mi >= 0 ? c.messages[mi] : null, r = m && m.runs && m.runs[bi];
     if (m && mi >= 0) { (A.blocks[mi] = A.blocks[mi] || [])[bi] = { lang: run || "", code: text }; }
     return '<div class="code" data-mi="' + mi + '" data-bi="' + bi + '" data-lang="' + esc(run || "") + '"><div class="code-head"><span>' + esc(lang || "text") + "</span><span>" + (run && mi != null && mi >= 0 ? '<button class="btn small primary" data-ai="run-code" title="Run it on your computer and see what happens">▶ Run</button> ' : "") +
-      '<button class="btn small" data-ai="copy-code">Copy</button> <button class="btn small" data-ai="dl-code">Download</button></span></div><pre><code>' + esc(text) + "</code></pre>" +
+      '<button class="btn small" data-ai="copy-code">Copy</button>' + (workFiles(m).length ? "" : ' <button class="btn small" data-ai="dl-code">Download</button>') + '</span></div><pre><code>' + esc(text) + "</code></pre>" +
       (run && mi != null && mi >= 0 ? '<label class="run-stdin"><span class="faint small">Input the program will read — one answer per line, if it asks for any (leave empty if it needs none):</span><textarea class="input small" data-ai-stdin rows="2" spellcheck="false" placeholder="e.g. for a rock-paper-scissors loop:&#10;rock&#10;quit">' + esc((r && r.stdin) || "") + "</textarea></label>" : "") +
       (r ? runOut(r) : "") + "</div>";
   };
@@ -861,6 +861,19 @@
     const url = part.type === "image_url" && part.image_url && part.image_url.url;
     return n + (typeof url === "string" ? Math.floor((url.length - url.indexOf(",") - 1) * 3 / 4) : 0);
   }, 0) : 0), 0);
+  // Context in use: the model's real count from the last answer that reported one (agent chats:
+  // the AI's instructions, tool list, tool calls and files read, which the estimate can't see),
+  // plus an estimate of what came after it; otherwise the estimate alone.
+  const CTX_TIP = "How much of the model's memory this chat fills. In an agent chat this includes the AI's instructions, its tool list, every tool call and the files it read, not just the messages you see.";
+  const READ_TIP = "Tokens read: text the model had to read before answering. A new agent chat starts with about 3,000 (the AI's instructions and tool list), plus your message and any files it opens. Text it still holds from the last answer is not read again. It holds one chat at a time, so after another chat, or 20 quiet minutes, it reads the whole chat again.";
+  function ctxUsed(c) {
+    const from = Math.min(c.summaryUpTo || 0, c.messages.length);
+    for (let i = c.messages.length - 1; i >= from; i--) {
+      const m = c.messages[i];
+      if (m.ctxTok > 0 && !m.pending) return m.ctxTok + estTokens(c.messages.slice(i + 1).filter((x) => !x.error && !x.pending).map((x) => ({ content: x.content })));
+    }
+    return estTokens(chatMessages(c, null));
+  }
   const chatCtx = (t) => (t && t.id === "split" ? +((splitState() && splitState().ctx) || chatDefaults().context_length) : 0);
   const SUMMARY_PROMPT = "Summarize the conversation so far so it can continue without the original messages. Use these sections and leave out empty ones: ## Request (what the user wants and any preferences), ## Done so far, ## Files and facts (exact names, numbers, errors), ## Decisions, ## Open questions and next steps. Be concise (under 350 words) but keep every detail needed to carry on. Never invent anything.";
   const WEB_PROMPT = "Some user messages include <web_results>: search results and page excerpts fetched from the internet for that question. Use them for current facts, quote carefully, and mention the source addresses you relied on. If they don't answer the question, say so.";
@@ -944,6 +957,16 @@
     }
     return out;
   }
+  // Files the AI changed in its work folder (pasted code, attachments, files it made): one download each, of the file as
+  // it is now, once the answer is done. (Each step's edit is not a file of its own: the last one has them all.)
+  // [path, chat] pairs; saved with the chat as m.workFiles, so they survive a reload (tool rows are not saved)
+  const workFiles = (m) => { if (!m || !m.agent) return []; if (!m.tools) return m.workFiles || []; const seen = new Map(); for (const x of m.tools) if (x.file && x.chat && x.status === "ok") seen.set(x.file, x.chat); return [...seen]; };
+  const workFilesHTML = (m) => {
+    const fs = m.pending ? [] : workFiles(m); if (!fs.length) return "";
+    return '<div class="workfiles"><svg class="icon"><use href="#i-file"/></svg><span>' + (fs.length === 1 ? "The finished file" : fs.length + " finished files") + '</span><span class="grow"></span>' +
+      fs.map(([p, chat]) => '<a class="btn small primary" href="/api/ai/agent/file?chat=' + encodeURIComponent(chat) + "&amp;path=" + encodeURIComponent(p) + '" download="' + esc(baseName(p)) +
+        '" title="Download ' + esc(p) + ' with all of the AI\'s changes"><svg class="icon"><use href="#i-download"/></svg><span>' + esc(baseName(p)) + "</span></a>").join("") + "</div>";
+  };
   // Notes from the AI's helper (it stopped a loop, hit the step limit, compressed the context...): shown under the answer.
   const notesHTML = (m) => (m.notes || []).map((n) => '<div class="agent-note' + (n.stop ? " stop" : "") + '" role="status"><svg class="icon"><use href="#i-warn"/></svg><span>' + esc(n.text) + "</span></div>").join("");
   const toolsHTML = (m) => {
@@ -952,7 +975,7 @@
     const cards = groupTools(m.tools || []).map((g) => { const x = g.last, f = g.first, open = x.status === "running" && !m.pending;
       return '<details class="toolcard ' + (open ? "bad" : x.status || "") + '"><summary><span class="tdot"></span><b>' + esc(x.name) + "</b>" + (g.count > 1 ? '<span class="tcount" title="The same call, made ' + g.count + ' times">×' + g.count + "</span>" : "") +
       " <span class=\"mono small\">" + esc((x.summary || "").replace(/^[A-Za-z_]+\(/, "(")) + '</span>' + (x.bridgeName ? '<span class="bridge-ran">ran on ' + esc(x.bridgeName) + "</span>" : "") + '<span class="tres">' + esc(x.result || (open ? "No result" : x.status === "running" ? "running…" : "")) + "</span>" +
-      (x.file && x.chat ? '<a class="tfile" href="/api/ai/agent/file?chat=' + encodeURIComponent(x.chat) + "&amp;path=" + encodeURIComponent(x.file) + '" download="' + esc(x.file.split("/").pop()) + '" title="Download ' + esc(x.file) + ' from the AI\'s work folder"><svg class="icon"><use href="#i-download"/></svg><span>' + esc(x.file.split("/").pop()) + "</span></a>" : "") + "</summary>" +
+      "</summary>" +
       (f.text ? "<pre>" + esc(f.text) + "</pre>" : "") + (f.diff ? "<pre>" + esc(f.diff.join("\n")) + "</pre>" : "") + (x !== f && x.text && x.text !== f.text ? "<pre>" + esc(x.text) + "</pre>" : "") + "</details>"; }).join("");
     const p = m.perm, perm = p ? '<div class="permcard"><b>' + esc(p.tool) + "</b>: " + esc(p.reason || "needs your OK") + (p.risk ? '<div class="err">This ' + esc(p.risk) + ".</div>" : "") + (p.command ? "<pre>" + esc(p.command) + "</pre>" : "") + (p.target ? '<div class="mono small">' + esc(p.target) + "</div>" : "") +
       (p.diff ? "<pre>" + esc(p.diff.lines.join("\n")) + "</pre>" : "") + '<div class="row" style="gap:8px;margin-top:8px"><button class="btn primary small" data-ai="agent-allow">Allow</button>' + (p.suggest ? '<button class="btn small" data-ai="agent-always">Allow for this chat</button>' : "") + '<button class="btn small danger" data-ai="agent-deny">Deny</button></div></div>' : "";
@@ -1020,6 +1043,7 @@
         }
         else if (ev.type === "usage") {
           usage = ev;
+          if (+ev.prompt > 0) msg.ctxTok = +ev.prompt + (+ev.completion || 0);   // the model's real count: instructions, tools and all
           readTok += Math.max(0, +(ev.read != null ? ev.read : ev.prompt) || 0); cachedTok += +ev.cached || 0; liveReadTok(readTok);
           if (+ev.completion > 0 && +ev.tok_s > 0) { genTok += +ev.completion; genSec += ev.completion / ev.tok_s; }
         }
@@ -1222,7 +1246,7 @@
       }
       case "copy": { const m = c.messages.slice().reverse().find((x) => x.role === "assistant" && x.content); if (m) copyText(m.content); else toast("Nothing to copy."); break; }
       case "export": { const md = c.messages.filter((m) => m.content).map((m) => (m.role === "user" ? "## You\n\n" : "## AI\n\n") + m.content).join("\n\n"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown" })); a.download = (c.title || "chat").replace(/[^\w.-]+/g, "-").slice(0, 40) + ".md"; a.click(); break; }
-      case "context": { const t = findTarget(c.target), cx = chatCtx(t), used = estTokens(chatMessages(c, null)); toast(cx ? "About " + used.toLocaleString() + " of " + cx.toLocaleString() + " tokens used (" + Math.round((100 * used) / cx) + "%)." : "About " + used.toLocaleString() + " tokens so far."); break; }
+      case "context": { const t = findTarget(c.target), cx = chatCtx(t), used = ctxUsed(c); toast(cx ? "About " + used.toLocaleString() + " of " + cx.toLocaleString() + " tokens used (" + Math.round((100 * used) / cx) + "%)." : "About " + used.toLocaleString() + " tokens so far."); break; }
       default: toast("Unknown command /" + cmd + ". Type /help."); break;
     }
     return true;
@@ -1309,7 +1333,7 @@
     if (force || (!A.stream && A.threadSig !== (c ? c.id + ":" + c.messages.length : ""))) renderThread();
     const t = c && findTarget(c.target);
     paintSend();
-    const cx = c && t ? chatCtx(t) : 0, used = c && t && cx ? estTokens(chatMessages(c, null)) : 0;
+    const cx = c && t ? chatCtx(t) : 0, used = c && t && cx ? ctxUsed(c) : 0;
     const ld = A.loadingModel && c && A.loadingModel.chat === c.id ? A.loadingModel : null, split = splitState(), sl = split && split.load;
     const pct = sl && sl.pct != null && Number.isFinite(+sl.pct) && ["loading", "warming up"].includes(sl.phase) &&
       (!ld || !ld.waitingFor) && (!ld || !ld.file || !split.model || split.model === ld.file) ? Math.max(0, Math.min(100, +sl.pct)) : null;
@@ -1326,7 +1350,7 @@
       A.wanted && (!findTarget("split") || findTarget("split").ready === false || (split && split.model !== A.wanted.file)) ? html`<b>${A.wanted.file.replace(/\.gguf$/i, "")}</b> will be loaded when you send your message.` : null;
     setHTML($("#chat-note"), loadNote ? loadNote : queuedAt ? html`The model is answering another chat — yours is next. Waiting ${Math.floor((Date.now() - queuedAt) / 1000)} s` : !list.length && A.targets && !A.wanted ? html`Nothing to chat with yet. <a href="#" data-ai-tab-link="models">Run a model</a> on the Models tab, or find one under <a href="#" data-ai-tab-link="search">Find models</a>.` : t && !t.ready ? html`${t.name} isn't loaded yet.` :
       A.compressing && c && A.compressing === c.id ? html`Compressing the earlier messages… <button class="btn small" type="button" data-ai="stop-compress">Stop</button>` : A.searching && c && A.searching === c.id ? html`Searching the web…` :
-      cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}<span data-live-tps>${liveTpsText(c)}</span>` : "");
+      cx ? html`${c.remote ? "From " + (c.remote.source || "yardcode") + (c.remote.host ? " on " + c.remote.host : "") + " · " : ""}<span title="${CTX_TIP}">Context: about ${used.toLocaleString()} of ${cx.toLocaleString()} tokens (${Math.min(100, Math.round((100 * used) / cx))}%)</span>${c.summary ? " · earlier messages compressed" : ""}${c.max_tokens ? "" : " · no reply limit"}<span data-live-tps title="${READ_TIP}">${liveTpsText(c)}</span>` : "");
   }
   // Send turns into Stop while an answer is coming, wherever you are (another chat, back from another page),
   // and Stop always works: it ends the request and tells the model to stop working on it.
@@ -1852,7 +1876,7 @@
     const meta = m.meta ? '<div class="meta">' + esc(m.meta) + "</div>" : "";
     const tools = !m.pending && !m.error && m.content ? '<div class="tools"><button data-ai="copy-msg" data-i="' + i + '">Copy</button>' +
       (canSpeak() ? '<button data-ai="read-msg" data-i="' + i + '">' + (TTS.msg === m ? "■ Stop reading" : "🔊 Read aloud") + "</button>" : "") + (last ? '<button data-ai="regen">Regenerate</button>' : "") + "</div>" : "";
-    return '<div class="msg assistant" data-i="' + i + '"><div class="avatar">AI</div><div class="bubble">' + toolsHTML(m) + '<div class="md">' + body + (m.pending && m.content ? '<span class="caret"></span>' : "") + "</div>" + notesHTML(m) + meta + tools + "</div></div>";
+    return '<div class="msg assistant" data-i="' + i + '"><div class="avatar">AI</div><div class="bubble">' + toolsHTML(m) + '<div class="md">' + body + (m.pending && m.content ? '<span class="caret"></span>' : "") + "</div>" + workFilesHTML(m) + notesHTML(m) + meta + tools + "</div></div>";
   };
   function renderThread() {
     const c = curChat(), el = $("#thread"); if (!c || !el) return;
@@ -2006,6 +2030,7 @@
       msg.pending = false; msg.conn = null; delete msg.progress;
       if (!msg.error && !msg.content && !msg.thinking) msg.error = ctrl.signal.aborted ? "Stopped." : "The model sent an empty answer.";
       const secs = (performance.now() - (first || t0)) / 1000, tps = timings && timings.predicted_per_second ? timings.predicted_per_second : (chunks > 1 && secs > 0 ? (chunks - 1) / secs : 0);
+      if (timings && +timings.prompt_n >= 0 && (+timings.prompt_n || +timings.cache_n)) msg.ctxTok = (+timings.prompt_n || 0) + (+timings.cache_n || 0) + (+timings.predicted_n || 0);
       if (!msg.error || msg.content) msg.meta = [tps ? tps.toFixed(1) + " tokens/s" : "", (timings && timings.predicted_n ? timings.predicted_n : chunks) + " tokens", timings && timings.prompt_n ? (+timings.prompt_n).toLocaleString() + " tokens read" : "", ((performance.now() - t0) / 1000).toFixed(1) + " s", t.name].filter(Boolean).join(" · ");
       if (msg.error === "Stopped." && msg.content) msg.error = "";
       A.stream = null;
