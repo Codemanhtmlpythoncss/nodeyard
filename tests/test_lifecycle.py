@@ -111,6 +111,22 @@ class ModelWarmthTests(unittest.TestCase):
         lc.warm_inflight = True
         self.assertFalse(lc._should_warm(2000, sp, settings))   # one already in flight
 
+    def test_no_cadence_ping_soon_after_a_chat(self):
+        # The model has one slot: a ping replaces the chat cached there, so the next
+        # message would re-read it all. Pings wait until it has sat unused a while.
+        backend = Backend(split={"model": "sample.gguf", "loaded": True, "ready": True, "stale": None, "shares": []})
+        lc = self.make_lifecycle(backend)
+        lc.observe(5000)
+        settings, sp = lc.settings(), lc._split_state()
+        lc.warm_loaded_model, lc.last_warm_at = "sample.gguf", 0
+        lc.real_used_at = 5000 - lifecycle.WARM_AFTER_USE + 60
+        self.assertFalse(lc._should_warm(5000, sp, settings))   # chatted a few minutes ago
+        lc.real_used_at = 5000 - lifecycle.WARM_AFTER_USE - 1
+        self.assertTrue(lc._should_warm(5000, sp, settings))    # quiet long enough
+        lc.warm_loaded_model = ""
+        lc.real_used_at = 4990
+        self.assertTrue(lc._should_warm(5000, sp, settings))    # a fresh load still warms at once
+
     def test_keep_warm_pings_the_idle_loaded_model(self):
         backend = Backend(split={"model": "sample.gguf", "loaded": True, "ready": True, "stale": None, "shares": []})
         lc = self.make_lifecycle(backend)

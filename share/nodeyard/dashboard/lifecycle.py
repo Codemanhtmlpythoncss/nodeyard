@@ -17,6 +17,8 @@ DEFAULTS = {"enabled": False, "idle_seconds": 1800, "auto_reload": True, "keep_l
 PREF_KEY = "model_lifecycle"
 POLL_SECONDS = 15
 WARM_SECONDS = 60                    # keep-warm: ping the idle, loaded split model this often so it stays hot
+WARM_AFTER_USE = 1200                # ...but only once nothing has used it through the dashboard for this long: the model
+                                     # has one slot, and a ping replaces the chat it holds, so the next message re-reads it all
 SLOTS_STALE = 3 * POLL_SECONDS       # a /slots answer older than this doesn't prove the model is idle
 UNLOADED_SETTLE = 60                 # the cluster view may still say "loaded" this long after an unload
 RETRY_BASE, RETRY_MAX = 300, 3600    # a failed unload is retried after 5, 10, 20... minutes, at most hourly
@@ -96,6 +98,7 @@ class Lifecycle:
         self.warm_inflight = False
         self.warm_error = ""
         self.warm_loaded_model = ""   # the model we've already warmed since it last loaded
+        self.real_used_at = None      # when a chat or API request through the dashboard last used the split model
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -160,7 +163,7 @@ class Lifecycle:
             self.tokens[token] = target
             self.inflight[target] += 1
             if target == "split":
-                self.split["last_used"] = self.clock()
+                self.split["last_used"] = self.real_used_at = self.clock()
         return token
 
     def end(self, token):
@@ -172,7 +175,7 @@ class Lifecycle:
             if self.inflight[target] <= 0:
                 del self.inflight[target]
             if target == "split":
-                self.split["last_used"] = self.clock()
+                self.split["last_used"] = self.real_used_at = self.clock()
         if target.startswith("ollama:"):
             self._after_ollama_use(target)
 
@@ -371,6 +374,8 @@ class Lifecycle:
                 return True       # just became ready after a load: warm it now
             if now - self.last_warm_at < WARM_SECONDS:
                 return False
+            if self.real_used_at is not None and now - self.real_used_at < WARM_AFTER_USE:
+                return False     # in use lately, so still hot; a ping now would wipe the cached chat
         return True
 
     def _keep_warm(self, now, sp, settings):
