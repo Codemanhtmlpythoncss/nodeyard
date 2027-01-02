@@ -275,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""   # (don't announce the Python version to every client)
     protocol_version = "HTTP/1.1"
     v1_bearer = False  # this request carried the server's API key (set by the /api/v1 gate, for one request)
+    app_key = None     # the named key this request signed in to the app with (set by apikeys' app gate)
     unread = 0         # bytes of this request's body still waiting in the socket
 
     def log_message(self, fmt, *args):
@@ -420,12 +421,18 @@ class Handler(BaseHTTPRequestHandler):
         return m.value if m else None
 
     def _token(self):
+        k = self.app_key
+        if k is not None:     # the app signed in with a named key: its own owner for terminals, chats, ...
+            return "apikey:" + str(k.get("id"))
         return self._cookie(authmod.COOKIE)
 
     def _authed(self):
         a = self.ctx.auth
         if a is None:
             return True
+        if self.app_key is not None:   # still allowed? (a long stream notices a key turned off or deleted)
+            store = getattr(self.ctx, "apikeys", None)
+            return store is not None and store.still_signed_in(self.app_key, getattr(self, "app_key_hash", None))
         if a.valid(self._token()):
             return True
         # Signed in within the last month? A remembered browser skips the password — but never from
@@ -459,9 +466,15 @@ class Handler(BaseHTTPRequestHandler):
     def _gate(self, public=False):
         """True if the request may go on; otherwise the answer has been sent."""
         self.v1_bearer = False   # one kept-open connection (a proxy's) can carry many people's requests
+        self.app_key = None
         v1 = getattr(self.ctx, "v1_gate", None)
         if v1 is not None and self.path.startswith("/api/v1/"):
             return v1(self)    # the control API: the server API key (or a signed-in session)
+        app = getattr(self.ctx, "app_gate", None)
+        bearer = self.headers.get("Authorization", "")
+        if (app is not None and self.ctx.auth is not None and self.path.startswith("/api/")
+                and bearer[:7].lower() == "bearer " and bearer[7:].strip().startswith("ny_")):
+            return app(self)   # the iPhone app signed in with a named key: only what that key's app permissions allow
         if self.ctx.auth is None:
             if not self._host_ok():
                 self._json({"ok": False, "error": "This dashboard only answers on localhost."}, 403)
@@ -585,7 +598,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "uptime": int(time.time() - STARTED), "data_age": round(age, 1) if age is not None else None,
                                    "fresh": age is not None and age < max(30, srv.store.interval * 6)})
             if path == "/api/auth":
-                return self._json({"ok": True, "enabled": srv.auth is not None, "authenticated": self._authed()})
+                out = {"ok": True, "enabled": srv.auth is not None, "authenticated": self._authed()}
+                if self.app_key is not None:
+                    out["key"] = srv.apikeys.app_view(self.app_key)
+                return self._json(out)
             if path == "/api/state":
                 if q.get("fresh") and time.time() - srv.store.updated > 2:
                     srv.store.poll()
@@ -735,6 +751,8 @@ class Handler(BaseHTTPRequestHandler):
         if not bridge_bearer_post and not self._gate():
             return
         if path == "/api/logout":
+            if self.app_key is not None:   # the app forgets its key itself; nothing is kept here to end
+                return self._json({"ok": True})
             if not self._csrf_ok():
                 return
             if srv.auth is not None:

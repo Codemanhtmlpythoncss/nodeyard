@@ -700,7 +700,9 @@ class Terminals:
             raise TermError("That isn't a valid user name.")
         auth = self.ctx.auth
         owner = handler._token() or "local"
-        if auth is not None and not self.is_unlocked(owner):
+        # The app signed in with a key that has "App: terminal": that key is the proof (it has no password to give).
+        by_key = getattr(handler, "app_key", None) is not None
+        if auth is not None and not by_key and not self.is_unlocked(owner):
             ip = handler.client_address[0]
             wait = auth.retry_after(ip)
             if wait:

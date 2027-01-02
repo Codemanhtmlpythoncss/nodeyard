@@ -185,8 +185,7 @@ final class ImageCache {
         if let task = running[url] { return await task.value }
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url)
-            let c = api.cookieHeader
-            if !c.isEmpty { req.setValue(c, forHTTPHeaderField: "Cookie") }
+            for (name, value) in api.authHeaders { req.setValue(value, forHTTPHeaderField: name) }
             req.setValue("1", forHTTPHeaderField: "X-Nodeyard")
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
                   (resp as? HTTPURLResponse)?.statusCode == 200,

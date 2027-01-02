@@ -117,7 +117,17 @@ def _skip_value(buf, off, vtype):
 # kept on CPU (--cpu-moe) so attention/dense stay on the GPU.
 _WANTED = ("block_count", "attention.head_count", "attention.head_count_kv",
            "attention.key_length", "attention.value_length", "embedding_length",
-           "context_length", "expert_count")
+           "context_length", "expert_count", "full_attention_interval", "ssm.state_size")
+
+# Hybrid models mix attention layers (which keep a KV cache that grows with the
+# context) with recurrent/linear layers (a small fixed state, no per-token KV).
+# llama.cpp only gives KV to the attention layers, so counting every layer makes
+# the context look several times bigger than it is.  These archs put one full
+# attention layer every N layers; N comes from <arch>.full_attention_interval when
+# the file has it, else llama.cpp's default below.
+_HYBRID_INTERVAL = {"qwen3next": 4, "qwen35": 4, "qwen35moe": 4}
+# Purely recurrent archs: no KV cache at all.
+_NO_KV_ARCHS = {"mamba", "mamba2", "rwkv6", "rwkv6qwen2", "rwkv7", "arwkv7"}
 
 
 def gguf_metadata(header):
@@ -191,6 +201,7 @@ def gguf_params(header):
     return {
         "arch": arch,
         "n_layer": n_layer,
+        "n_layer_kv": _kv_layers(meta, arch, n_layer),
         "n_head_kv": n_head_kv or n_head,
         "n_embd": embed or (n_head * key_length if n_head else 0),
         "key_length": key_length,
@@ -198,6 +209,34 @@ def gguf_params(header):
         "n_ctx_train": n_ctx_train,
         "n_expert": n_expert or 0,
     }
+
+
+def _kv_layers(meta, arch, n_layer):
+    """How many layers keep a KV cache (the attention ones), for hybrid models.
+
+    A per-layer head_count_kv array (jamba, lfm2, granite-hybrid, nemotron-h) has 0
+    for the recurrent layers, so its non-zero entries are the attention layers.
+    Interval hybrids (qwen3-next, qwen3.5) have one attention layer every N.
+    Otherwise every layer has attention.
+    """
+    if arch in _NO_KV_ARCHS:
+        return 0
+    heads = meta.get("%s.attention.head_count_kv" % arch)
+    if isinstance(heads, list) and heads:
+        try:
+            return sum(1 for h in heads if int(h) > 0)
+        except (TypeError, ValueError):
+            return n_layer
+    interval = meta.get("%s.full_attention_interval" % arch)
+    if interval is None and arch in _HYBRID_INTERVAL and ("%s.ssm.state_size" % arch) in meta:
+        interval = _HYBRID_INTERVAL[arch]
+    try:
+        interval = int(interval or 0)
+    except (TypeError, ValueError):
+        interval = 0
+    if interval > 1:
+        return max(1, n_layer // interval)
+    return n_layer
 
 
 # ggml tensor types: (bytes per block, elements per block). Used only for the
@@ -302,12 +341,15 @@ def active_fraction(header):
 def kv_bytes_per_token(params, kv_cache="f16"):
     """Bytes of KV cache the whole model adds for each token of context.
 
-    = n_layer * n_head_kv * (key_length + value_length) * bytes-per-element.
+    = n_layer_kv * n_head_kv * (key_length + value_length) * bytes-per-element,
+    where n_layer_kv is the layers that keep KV (all of them, except in hybrid
+    attention/recurrent models).
     """
     elem = KV_ELEM_BYTES.get(kv_cache)
     if elem is None:
         raise ValueError("kv_cache must be one of %s" % ", ".join(sorted(KV_ELEM_BYTES)))
-    per_tok = params["n_layer"] * params["n_head_kv"] * (params["key_length"] + params["value_length"]) * elem
+    layers = params.get("n_layer_kv", params["n_layer"])
+    per_tok = layers * params["n_head_kv"] * (params["key_length"] + params["value_length"]) * elem
     return int(round(per_tok))
 
 

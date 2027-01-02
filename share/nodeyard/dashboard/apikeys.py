@@ -6,8 +6,15 @@ The one shared server API key keeps full access. A named key can only do what it
   load      POST /api/v1/models/load, models/unload
   download  POST /api/v1/models/download
 Its models list ([] = every model) limits chat and load, and what /api/v1/models shows it. Limits are
-requests per minute, requests per day and tokens per day (0 = none). Usage is counted per key, per day
-and per model.
+requests per minute, requests per day, tokens per day and the longest reply (0 = none). Usage is counted
+per key, per day and per model. A key can also have an end date, after which it stops working.
+
+Without "load", a chat can't start a model either: asking for one that isn't loaded is refused instead of
+switching the cluster over to it.
+
+App sign-in: a key with the "app" permission can sign in to the Nodeyard iPhone app (the server address and
+the key, no password). It then reaches only the parts of the dashboard API its app permissions allow (see
+APP_ROUTES), never settings, passwords or these keys.
 
 The secret ("ny_" + 40 characters) is shown once; only its sha256 is kept, in apikeys.json (mode 600).
 The dashboard routes (/api/apikeys*) need a signed-in dashboard session: no API key can reach them.
@@ -25,15 +32,27 @@ FILE = "apikeys.json"
 MAX_KEYS = 100
 MAX_MODELS = 200
 UNLOCK_SECONDS = 600   # how long the API keys card stays open after the password
+APP_FAIL_LIMIT, APP_FAIL_WINDOW = 10, 300   # wrong app keys from one address before it must wait
 PERMS = (
     ("chat", "Chat", "Send chats to the models it may use (and the web search tool)."),
     ("list", "See models", "See which models exist, what is loaded and task progress."),
-    ("load", "Load and unload", "Load or unload the models it may use (changes what the cluster runs)."),
+    ("load", "Load and unload", "Load, unload or switch the models it may use (changes what the cluster runs). "
+                                "Without it, a chat for a model that isn't loaded is refused instead of loading it."),
     ("download", "Download", "Download new model files from Hugging Face."),
+    ("app", "Sign in to the app", "Sign in to the Nodeyard iPhone app with the server address and this key, no password. "
+                                  "The app then shows only what the app permissions below allow; chat uses the permissions above."),
+    ("view", "App: overview", "See the machines, pods, charts, storage and jobs (read only)."),
+    ("logs", "App: logs", "Read pod logs, the dashboard log and the audit log."),
+    ("music", "App: music", "Play and search music and change playlists."),
+    ("manage", "App: actions", "Wake machines, clean up, restart the dashboard, check and install updates, change devices and services."),
+    ("terminal", "App: terminal", "A shell on the machines and nodeyard commands: full control. Only for people you trust."),
 )
 PERM_IDS = tuple(p[0] for p in PERMS)
-DEFAULT_PERMS = {"chat": True, "list": True, "load": False, "download": False}
-LIMITS = ("rpm", "rpd", "tpd")
+APP_PERMS = ("app", "view", "logs", "music", "manage", "terminal")
+DEFAULT_PERMS = {"chat": True, "list": True, "load": False, "download": False,
+                 "app": False, "view": False, "logs": False, "music": False, "manage": False, "terminal": False}
+LIMITS = ("rpm", "rpd", "tpd", "reply")
+LIMIT_NAMES = {"rpm": "Requests per minute", "rpd": "Requests per day", "tpd": "Tokens per day", "reply": "Longest reply (tokens)"}
 ROUTE_PERMS = {
     ("POST", "chat/completions"): "chat", ("POST", "web/tool"): "chat",
     ("GET", "status"): "list", ("GET", "targets"): "list", ("GET", "models"): "list",
@@ -41,6 +60,22 @@ ROUTE_PERMS = {
     ("POST", "models/load"): "load", ("POST", "models/unload"): "load",
     ("POST", "models/download"): "download",
     ("GET", "usage"): "list",
+}
+# What a key signed in to the app may reach: dashboard API path (and everything under it) -> app permission.
+# The longest match wins. "" = any key that may sign in. Anything not listed (settings, passwords, API keys,
+# the web AI chat, ...) is refused. A POST to a "view" path changes something, so it needs "manage".
+APP_ROUTES = {
+    "/api/auth": "", "/api/logout": "",
+    "/api/state": "view", "/api/stream": "view", "/api/history": "view", "/api/dashboard/version": "view",
+    "/api/memory": "view", "/api/memory/action": "manage", "/api/hwcare": "view", "/api/hwcare/probe": "manage",
+    "/api/storage/usage": "view", "/api/storage/scan": "manage", "/api/updates": "view", "/api/updates/check": "manage",
+    "/api/updates/apply": "manage", "/api/update/run": "manage", "/api/job": "view", "/api/job/cancel": "manage",
+    "/api/doctor": "view", "/api/homelab": "manage", "/api/homelab/services": "view", "/api/devices": "manage",
+    "/api/devices/connections": "view", "/api/cleanup": "view", "/api/cleanup/run": "manage", "/api/cleanup/auto": "manage",
+    "/api/refresh-all": "manage", "/api/dashboard/restart": "manage",
+    "/api/logs": "logs", "/api/diag/log": "logs", "/api/audit": "logs",
+    "/api/music": "music",
+    "/api/term": "terminal", "/api/run": "terminal", "/api/commands": "terminal",
 }
 ID_RE = re.compile(r"^k_[0-9a-f]{8}$")
 SAVE_EVERY = 10.0      # usage is written within this many seconds (settings changes at once)
@@ -111,12 +146,24 @@ def _clean_limits(v, base=None):
         return limits
     if not isinstance(v, dict):
         raise KeyError_("limits must be an object like {\"rpd\": 1000}.")
-    names = {"rpm": "Requests per minute", "rpd": "Requests per day", "tpd": "Tokens per day"}
     for k, n in v.items():
         if k not in LIMITS:
             raise KeyError_("Unknown limit %r (use: %s)." % (k, ", ".join(LIMITS)))
-        limits[k] = _int(n, names[k])
+        limits[k] = _int(n, LIMIT_NAMES[k], high=10 ** 6 if k == "reply" else 10 ** 12)
     return limits
+
+
+def _clean_expires(v):
+    """The key's end: 0 = never, a unix time, or a "YYYY-MM-DD" day (the key works to the end of it)."""
+    if v in (None, "", 0, False):
+        return 0
+    if isinstance(v, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", v.strip()):
+        try:
+            day = time.strptime(v.strip(), "%Y-%m-%d")
+        except ValueError:
+            raise KeyError_("The end date must be a real day (YYYY-MM-DD).") from None
+        return int(time.mktime(day)) + 86399
+    return _int(v, "The end date", low=1, high=4102444800)
 
 
 def _ollama_model(name):
@@ -247,6 +294,8 @@ class Store:
     def public(self, k):
         self._usage(k)
         out = {f: k.get(f) for f in ("id", "name", "prefix", "created", "last_used", "disabled", "models", "perms", "limits", "usage")}
+        out["expires"] = int(k.get("expires") or 0)
+        out["expired"] = bool(out["expires"] and out["expires"] < time.time())
         out["revealable"] = k.get("id") in self.secrets
         return out
 
@@ -266,6 +315,7 @@ class Store:
         models = _clean_models(body.get("models"))
         perms = _clean_perms(body.get("perms"))
         limits = _clean_limits(body.get("limits"))
+        expires = _clean_expires(body.get("expires"))
         secret = "ny_" + secrets.token_urlsafe(30)[:40]
         with self.lock:
             if len(self.keys) >= MAX_KEYS:
@@ -275,7 +325,7 @@ class Store:
             while key_id in ids:
                 key_id = "k_" + secrets.token_hex(4)
             k = {"id": key_id, "name": name, "prefix": secret[:10], "hash": _hash(secret), "created": int(time.time()),
-                 "last_used": 0, "disabled": False, "models": models, "perms": perms, "limits": limits}
+                 "last_used": 0, "disabled": False, "models": models, "perms": perms, "limits": limits, "expires": expires}
             self._usage(k)
             self.keys.append(k)
             self._save()
@@ -314,6 +364,8 @@ class Store:
                 new["limits"] = _clean_limits(body["limits"], k.get("limits"))
             if "disabled" in body:
                 new["disabled"] = bool(body["disabled"])
+            if "expires" in body:
+                new["expires"] = _clean_expires(body["expires"])
             k.update(new)
             self._save()
             return json.loads(json.dumps(self.public(k)))
@@ -353,6 +405,38 @@ class Store:
         return bool((k.get("perms") or {}).get(perm))
 
     @staticmethod
+    def blocked(k, now=None):
+        """Why this key can't be used at all right now (turned off, past its end date), or ""."""
+        if k.get("disabled"):
+            return "This API key is turned off. Turn it on again in the dashboard (Settings > API keys)."
+        end = int(k.get("expires") or 0)
+        if end and end < (time.time() if now is None else now):
+            return "This API key ended on %s. Give it a later end date in the dashboard (Settings > API keys)." % (
+                time.strftime("%Y-%m-%d", time.localtime(end)))
+        return ""
+
+    def still_signed_in(self, k, key_hash=None, now=None):
+        """A key the app signed in with earlier on this request: still here, same secret, on, may sign in."""
+        with self.lock:
+            here = any(x is k for x in self.keys) and (key_hash is None or k.get("hash") == key_hash)
+        return here and not self.blocked(k, now) and self.may(k, "app")
+
+    @staticmethod
+    def reply_cap(k):
+        """The longest reply (tokens) this key may ask for, 0 = no cap."""
+        try:
+            return max(0, int((k.get("limits") or {}).get("reply") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def app_view(k):
+        """What GET /api/auth tells the app about a signed-in key: its name and what it may use."""
+        perms = k.get("perms") or {}
+        return {"name": k.get("name"), "prefix": k.get("prefix"), "expires": int(k.get("expires") or 0),
+                "perms": {p: bool(perms.get(p)) for p in PERM_IDS}, "models": list(k.get("models") or [])}
+
+    @staticmethod
     def allows_model(k, names):
         allowed = k.get("models") or []
         if not allowed:
@@ -365,8 +449,9 @@ class Store:
         """Counts one request against the key's limits. Returns an error sentence, or "" when it may go on."""
         now = time.time() if now is None else now
         with self.lock:
-            if k.get("disabled"):
-                return "This API key is turned off. Turn it on again in the dashboard (Settings > API keys)."
+            why = self.blocked(k, now)
+            if why:
+                return why
             lim = k.get("limits") or {}
             u = self._usage(k, now)
             t = u["today"]
@@ -440,6 +525,22 @@ def route_perm(method, path):
     return ROUTE_PERMS.get((method, rest[len("/api/v1/"):].rstrip("/")))
 
 
+def app_perm(method, path):
+    """The app permission a dashboard API call needs for a key signed in to the app: "" (any such key), a
+    permission id, or None when no key may make it."""
+    rest = path.split("?", 1)[0].rstrip("/") or "/"
+    best = None
+    for prefix, perm in APP_ROUTES.items():
+        if (rest == prefix or rest.startswith(prefix + "/")) and (best is None or len(prefix) > len(best[0])):
+            best = (prefix, perm)
+    if best is None:
+        return None
+    perm = best[1]
+    if perm == "view" and method not in ("GET", "HEAD"):
+        return "manage"
+    return perm
+
+
 def estimate_tokens(obj):
     """A rough token count (4 characters a token) for when the model reports none."""
     try:
@@ -482,6 +583,58 @@ def register(ctx, args, models_fn=None):
     store.start_flusher()
     ctx.apikeys = store
 
+    fails = {}     # ip -> times of wrong keys sent to the app sign-in
+    flock = threading.Lock()
+
+    def app_gate(h):
+        """A request from the app signed in with a named key (Authorization: Bearer ny_...). True when it may
+        go on (h.app_key is then the key); otherwise the answer has been sent."""
+        ip = str((getattr(h, "client_address", None) or ("",))[0])
+        fwd = h._forwarded() if hasattr(h, "_forwarded") else None
+        if fwd:
+            ip = "internet:" + fwd
+        now = time.time()
+        with flock:
+            for i in [i for i, ts in fails.items() if not any(now - t < APP_FAIL_WINDOW for t in ts)]:
+                del fails[i]
+            recent = [t for t in fails.get(ip, []) if now - t < APP_FAIL_WINDOW]
+        if len(recent) >= APP_FAIL_LIMIT:
+            h._json({"ok": False, "error": "Too many wrong keys. Try again in a few minutes."}, 429, {"Retry-After": "300"})
+            return False
+        supplied = h.headers.get("Authorization", "")[7:].strip()
+        entry = store.match(supplied)
+        if entry is None:
+            with flock:
+                fails.setdefault(ip, []).append(now)
+            time.sleep(0.3)
+            h._json({"ok": False, "error": "That API key isn't right. Check it in the dashboard (Settings > API keys).", "auth": True}, 401)
+            return False
+        why = store.blocked(entry, now)
+        if why:
+            h._json({"ok": False, "error": why, "auth": True}, 401)   # 401: the app shows why and goes back to sign-in
+            return False
+        if not store.may(entry, "app"):
+            h._json({"ok": False, "error": "This API key can't sign in to the app. Give it the \"Sign in to the app\" "
+                                           "permission in the dashboard (Settings > API keys).", "auth": True}, 401)
+            return False
+        path = h.path.split("?", 1)[0]
+        perm = app_perm(h.command, path)
+        if perm is None:
+            h._json({"ok": False, "error": "An API key can't use this part of the dashboard. Sign in with the password for it."}, 403)
+            return False
+        if perm and not store.may(entry, perm):
+            label = {p[0]: p[1] for p in PERMS}[perm]
+            h._json({"ok": False, "error": "This API key isn't allowed to use that. Give it the \"%s\" permission in the "
+                                           "dashboard (Settings > API keys)." % label, "perm": perm}, 403)
+            return False
+        store.touch(entry, now)
+        h.app_key = entry
+        h.app_key_hash = entry.get("hash")
+        h.v1_bearer = True    # a header no web page can make a browser send, so no cross-site check is needed
+        return True
+
+    ctx.app_gate = app_gate
+
     unlocks = {}   # sha256(session) -> expiry: browsers that typed the password for this card lately
     ulock = threading.Lock()
 
@@ -516,7 +669,7 @@ def register(ctx, args, models_fn=None):
 
     def listing(h, q):
         left = unlocked(h)
-        perms_list = [{"id": i, "label": label, "help": hlp} for i, label, hlp in PERMS]
+        perms_list = [{"id": i, "label": label, "help": hlp, "app": i in APP_PERMS} for i, label, hlp in PERMS]
         if not left:
             h._json({"ok": True, "locked": True, "count": len(store.keys), "keys": [], "models": [], "perms": perms_list})
             return

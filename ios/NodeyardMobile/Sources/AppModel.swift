@@ -9,12 +9,15 @@ final class AppModel: ObservableObject {
         static let server = "nodeyard.server"
         static let faceID = "nodeyard.faceID"
         static let active = "nodeyard.signedIn"
+        static let access = "nodeyard.keyAccess"     // what the API key may do (not secret: the key is in the Keychain)
     }
 
     @Published private(set) var api: NodeyardAPI?
     @Published var faceIDEnabled: Bool { didSet { UserDefaults.standard.set(faceIDEnabled, forKey: Key.faceID) } }
     @Published var locked = false
     @Published var signedOutReason: String?
+    /// Signed in with an API key: what it may see and use. nil = signed in with the password (everything).
+    @Published private(set) var keyAccess: NodeyardAPI.KeyAccess?
 
     let cluster = ClusterStore()
     let player = MusicPlayer()
@@ -24,24 +27,46 @@ final class AppModel: ObservableObject {
         faceIDEnabled = UserDefaults.standard.bool(forKey: Key.faceID)
         if UserDefaults.standard.bool(forKey: Key.active),
            let saved = UserDefaults.standard.string(forKey: Key.server).flatMap(URL.init(string:)) {
-            use(NodeyardAPI(base: saved, cookie: Keychain.load(Keychain.cookie(saved)) ?? "", password: Keychain.load(Keychain.password(saved))))
+            let key = Keychain.load(Keychain.apiKey(saved))
+            let cached = key == nil ? nil : UserDefaults.standard.data(forKey: Key.access)
+                .flatMap { try? JSONDecoder().decode(NodeyardAPI.KeyAccess.self, from: $0) }
+            use(NodeyardAPI(base: saved, cookie: Keychain.load(Keychain.cookie(saved)) ?? "", password: Keychain.load(Keychain.password(saved)),
+                            apiKey: key), access: cached ?? (key == nil ? nil : NodeyardAPI.KeyAccess()))
         }
         locked = faceIDEnabled && api != nil
     }
 
     var server: URL? { api?.base }
 
-    /// Signed in: remember the address and start the live feed.
-    func use(_ api: NodeyardAPI) {
-        api.onSignedOut = { [weak self] in
-            Task { @MainActor in self?.signedOut("The dashboard password changed, or the sign-in ran out. Sign in again.") }
+    /// May this sign-in see or use that part of the app? Always yes with the password.
+    func may(_ perm: String) -> Bool { keyAccess?.may(perm) ?? true }
+    func may(any perms: String...) -> Bool { perms.contains(where: may) }
+
+    /// Signed in: remember the address and start the live feed. access: what an API key may do (nil = the password).
+    func use(_ api: NodeyardAPI, access: NodeyardAPI.KeyAccess? = nil) {
+        api.onSignedOut = { [weak self] why in
+            Task { @MainActor in self?.signedOut(why ?? "The dashboard password changed, or the sign-in ran out. Sign in again.") }
         }
         self.api = api
+        setAccess(api.usesKey ? access ?? NodeyardAPI.KeyAccess() : nil)
+        if api.usesKey { Task { await refreshAccess() } }
         signedOutReason = nil
         UserDefaults.standard.set(api.base.absoluteString, forKey: Key.server)
         UserDefaults.standard.set(true, forKey: Key.active)
         player.api = api
         cluster.start(api)
+    }
+
+    /// The dashboard's owner may have changed what the key may do: ask again (at sign-in and back in the front).
+    func refreshAccess() async {
+        guard let api, api.usesKey, let state = try? await api.authState() else { return }
+        if state.authenticated, let key = state.key, self.api === api { setAccess(key) }
+    }
+
+    private func setAccess(_ access: NodeyardAPI.KeyAccess?) {
+        if keyAccess != access { keyAccess = access }
+        if let access, let data = try? JSONEncoder().encode(access) { UserDefaults.standard.set(data, forKey: Key.access) }
+        else { UserDefaults.standard.removeObject(forKey: Key.access) }
     }
 
     func signOut() async {
@@ -50,6 +75,7 @@ final class AppModel: ObservableObject {
         cluster.stop()
         await api.signOut()
         UserDefaults.standard.set(false, forKey: Key.active)
+        setAccess(nil)
         self.api = nil
     }
 
@@ -59,6 +85,8 @@ final class AppModel: ObservableObject {
         cluster.stop()
         signedOutReason = why
         UserDefaults.standard.set(false, forKey: Key.active)
+        if let api, api.usesKey { Keychain.delete(Keychain.apiKey(api.base)) }   // a refused key isn't kept
+        setAccess(nil)
         api = nil
     }
 

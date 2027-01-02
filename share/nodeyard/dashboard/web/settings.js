@@ -284,6 +284,11 @@
     const keyCount = (n) => Math.max(0, Number(n) || 0).toLocaleString();
     const usageTokens = (u) => keyCount(((u && u.prompt_tokens) || 0) + ((u && u.completion_tokens) || 0));
     const limitText = (n, unit) => Number(n) > 0 ? keyCount(n) + unit : "no limit";
+    const pad = (n) => String(n).padStart(2, "0");
+    // A key's end date: the last second of a day, as the day (local time) for the date box and the table.
+    const endDay = (t) => { const d = new Date(Number(t) * 1000); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); };
+    const permBox = (p) => html`<label class="check"><input type="checkbox" data-api-perm="${p.id}" ${selectedPerms[p.id] ? raw("checked") : ""}> <span>${p.label}<span class="faint small" style="display:block">${p.help}</span></span></label>`;
+    const selectedPerms = editing ? editing.perms || {} : { chat: true, list: true };
     const keyRows = keys.length ? keys.map((k) => {
       const usage = k.usage || {}, today = usage.today || {}, total = usage.total || {};
       const enabledPerms = perms.filter((p) => k.perms && k.perms[p.id]);
@@ -291,10 +296,10 @@
       const lastUsed = Number(k.last_used) > 0 ? fmt.ago(k.last_used) + " ago" : "never";
       const shown = T.apiKeyShown[k.id];
       return html`<tr>
-        <td><b>${k.name}</b></td><td class="mono">${shown ? html`<span class="copy" data-copy="${shown}" title="Click to copy" style="word-break:break-all">${shown}</span>` : k.prefix + "…"}</td><td>${k.disabled ? chip("off") : chip("on", "good")}</td>
+        <td><b>${k.name}</b></td><td class="mono">${shown ? html`<span class="copy" data-copy="${shown}" title="Click to copy" style="word-break:break-all">${shown}</span>` : k.prefix + "…"}</td><td>${k.disabled ? chip("off") : k.expired ? chip("ended", "bad") : chip("on", "good")}${Number(k.expires) > 0 ? html`<div class="faint small" style="margin-top:3px">${k.expired ? "ended" : "ends"} ${endDay(k.expires)}</div>` : ""}</td>
         <td class="wrap">${modelsText}</td>
         <td class="wrap">${enabledPerms.length ? html`<div class="row wrap" style="gap:4px">${enabledPerms.map((p) => chip(p.label))}</div>` : chip("none")}</td>
-        <td class="wrap">RPM ${limitText(k.limits && k.limits.rpm, "/min")}<br>Requests ${limitText(k.limits && k.limits.rpd, "/day")}<br>Tokens ${limitText(k.limits && k.limits.tpd, "/day")}</td>
+        <td class="wrap">RPM ${limitText(k.limits && k.limits.rpm, "/min")}<br>Requests ${limitText(k.limits && k.limits.rpd, "/day")}<br>Tokens ${limitText(k.limits && k.limits.tpd, "/day")}<br>Reply ${limitText(k.limits && k.limits.reply, " tokens")}</td>
         <td>${keyCount(today.requests)} requests<br>${usageTokens(today)} tokens</td><td>${keyCount(total.requests)} requests<br>${usageTokens(total)} tokens</td>
         <td>${lastUsed}</td><td><div class="row wrap" style="gap:5px">
           <button class="btn small" data-st="${shown ? "api-hide" : "api-reveal"}" data-id="${k.id}" ${!shown && !k.revealable ? raw('title="Made before full keys were kept: use New secret"') : ""}>${shown ? "Hide key" : "Show key"}</button>
@@ -306,9 +311,8 @@
         </div></td>
       </tr>`;
     }) : [];
-    const selectedPerms = editing ? editing.perms || {} : { chat: true, list: true };
     return card("API keys", html`
-      <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><p class="muted small" style="margin:0;flex:1">The shared key above has full access; named keys only reach the control API (/api/v1) and only what you allow.</p>
+      <div class="row wrap" style="gap:8px;align-items:center;margin-bottom:6px"><p class="muted small" style="margin:0;flex:1">The shared key above has full access; named keys only reach the control API (/api/v1) and, with "Sign in to the app", the iPhone app: only what you allow.</p>
         <button class="btn small" data-st="api-lock">Lock</button></div>
       ${data.server && data.server.usage ? html`<p class="small" style="margin:0 0 8px">Shared key usage: today ${keyCount((data.server.usage.today || {}).requests)} requests, ${usageTokens(data.server.usage.today)} tokens · total ${keyCount((data.server.usage.total || {}).requests)} requests, ${usageTokens(data.server.usage.total)} tokens</p>` : ""}
       ${keys.length ? html`<div class="tablewrap"><table class="tbl"><thead><tr><th>Name</th><th>Key</th><th>Status</th><th>Models</th><th>Permissions</th><th>Limits</th><th>Usage today</th><th>Total</th><th>Last used</th><th></th></tr></thead><tbody>${keyRows}</tbody></table></div>` : html`<p class="faint small">No named keys yet.</p>`}
@@ -322,12 +326,16 @@
           ${models.map((id) => html`<label class="check"><input type="checkbox" data-st="api-model" data-model="${id}" ${modelSet.has(id) ? raw("checked") : ""} ${allModels ? raw("disabled") : ""}> <span>${id}</span></label>`)}
         </div>
         <div class="field-l">Permissions</div>
-        <div style="display:flex;flex-direction:column;gap:7px">${perms.map((p) => html`<label class="check"><input type="checkbox" data-api-perm="${p.id}" ${selectedPerms[p.id] ? raw("checked") : ""}> <span>${p.label}<span class="faint small" style="display:block">${p.help}</span></span></label>`)}</div>
+        <div style="display:flex;flex-direction:column;gap:7px">${perms.filter((p) => !p.app).map(permBox)}</div>
+        ${perms.some((p) => p.app) ? html`<div class="field-l">iPhone app <span class="faint">(sign in with the server address and this key)</span></div>
+        <div style="display:flex;flex-direction:column;gap:7px">${perms.filter((p) => p.app).map(permBox)}</div>` : ""}
         <div class="field-l">Usage limits <span class="faint">(0 = no limit)</span></div>
         <div class="row wrap" style="gap:12px;align-items:flex-end">
           ${field("Requests per minute", html`<input class="input" id="st-api-rpm" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.rpm || 0 : 0}" style="width:150px">`)}
           ${field("Requests per day", html`<input class="input" id="st-api-rpd" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.rpd || 0 : 0}" style="width:150px">`)}
-          ${field("Tokens per day", html`<input class="input" id="st-api-tpd" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.tpd || 0 : 0}" style="width:150px">`)}</div>
+          ${field("Tokens per day", html`<input class="input" id="st-api-tpd" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.tpd || 0 : 0}" style="width:150px">`)}
+          ${field("Longest reply (tokens)", html`<input class="input" id="st-api-reply" type="number" min="0" step="1" value="${editing && editing.limits ? editing.limits.reply || 0 : 0}" style="width:150px">`)}
+          ${field("Ends on (empty = never)", html`<input class="input" id="st-api-expires" type="date" value="${editing && Number(editing.expires) > 0 ? endDay(editing.expires) : ""}" style="width:170px">`)}</div>
         <div class="row wrap" style="gap:8px"><button class="btn primary" data-st="api-save">${editing ? "Save changes" : "Create key"}</button>${editing ? html`<button class="btn" data-st="api-cancel">Cancel</button>` : ""}</div>
       </div>`);
   }
@@ -452,7 +460,8 @@
         name: $("#st-api-name").value.trim(),
         models: allModels ? [] : $$('[data-st="api-model"]:checked').map((box) => box.dataset.model),
         perms: Object.fromEntries($$('[data-api-perm]').map((box) => [box.dataset.apiPerm, box.checked])),
-        limits: { rpm: Math.max(0, +$("#st-api-rpm").value || 0), rpd: Math.max(0, +$("#st-api-rpd").value || 0), tpd: Math.max(0, +$("#st-api-tpd").value || 0) },
+        limits: { rpm: Math.max(0, +$("#st-api-rpm").value || 0), rpd: Math.max(0, +$("#st-api-rpd").value || 0), tpd: Math.max(0, +$("#st-api-tpd").value || 0), reply: Math.max(0, +$("#st-api-reply").value || 0) },
+        expires: $("#st-api-expires").value || 0,   // "YYYY-MM-DD": the key stops at the end of that day
       };
       const editing = T.apiKeyEditId;
       const r = editing ? await post("/api/apikeys/update", { id: editing, ...body }) : await post("/api/apikeys/create", body);

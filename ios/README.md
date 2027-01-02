@@ -11,6 +11,9 @@ A native SwiftUI app for your nodeyard cluster. No web pages inside: it reads th
 - **Terminal**: real terminals (SwiftTerm) on the server and the nodes.
 - Sign in with the dashboard password once. It's kept in the Keychain and used to sign in again when the session
   runs out.
+- Or sign in with an API key (`ny_...`) and the server address. The dashboard owner makes the key in
+  Settings > API keys and picks what it may see and do; the app shows only those parts
+  (see [docs/ai.md](../docs/ai.md#named-api-keys)).
 - Optional Face ID (or passcode) lock, which also hides the app in the app switcher.
 
 Your phone has to reach the dashboard, so turn on Tailscale on the phone and use the tailnet name

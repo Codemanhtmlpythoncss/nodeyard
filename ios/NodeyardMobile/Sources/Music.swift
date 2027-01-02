@@ -251,8 +251,7 @@ final class MusicPlayer: ObservableObject {
         duration = track.duration ?? 0
         artwork = nil
         var headers = ["X-Nodeyard": "1", "User-Agent": "NodeyardMobile/1.0"]
-        let c = api.cookieHeader
-        if !c.isEmpty { headers["Cookie"] = c }
+        headers.merge(api.authHeaders) { _, new in new }
         let asset = AVURLAsset(url: track.streamURL(api), options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 20

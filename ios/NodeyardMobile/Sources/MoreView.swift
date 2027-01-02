@@ -5,43 +5,81 @@ struct MoreView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var cluster: ClusterStore
     @StateObject private var actions = Actions()
+    @State private var settings = false
 
     var body: some View {
+        // Signed in with an API key: only the parts its app permissions allow (the dashboard refuses the rest anyway).
+        let canView = model.may("view"), terminal = model.may("terminal"), password = model.keyAccess == nil
         NavigationStack {
             List {
-                Section {
-                    link("Dashboard & cluster", "Restart, update, doctor, sign-in", "switch.2", ServerScreen())
-                    link("Terminal", "A shell on any machine", "terminal", TerminalsList())
-                    link("Commands", "Run any nodeyard command", "chevron.left.forwardslash.chevron.right", CommandsScreen())
+                if let key = model.keyAccess {
+                    Section {
+                        Label("Signed in with the API key \u{201C}\(key.name ?? "API key")\u{201D}", systemImage: "key.fill")
+                            .font(.system(size: 14, design: .rounded))
+                    } footer: {
+                        Text(ends(key) + "You see only what the dashboard's owner allowed.")
+                    }
+                    .rowStyle()
                 }
-                .rowStyle()
-                Section("Machines") {
-                    link("Updates", "OS packages on every node", "arrow.down.circle", UpdatesScreen())
-                    link("Hardware", "Model, temperatures, fans", "cpu", HardwareScreen())
-                    link("Memory", "What's using RAM, free it", "memorychip", MemoryScreen())
-                    link("Storage", "Disk use and what fills it", "internaldrive", StorageScreen())
-                    link("Connections", "LAN and Tailscale routes", "point.3.connected.trianglepath.dotted", ConnectionsScreen())
+                if canView || model.may("manage") || terminal {
+                    Section {
+                        link("Dashboard & cluster", password ? "Restart, update, doctor, sign-in" : "Restart, update, doctor", "switch.2", ServerScreen())
+                        if terminal {
+                            link("Terminal", "A shell on any machine", "terminal", TerminalsList())
+                            link("Commands", "Run any nodeyard command", "chevron.left.forwardslash.chevron.right", CommandsScreen())
+                        }
+                    }
+                    .rowStyle()
                 }
-                .rowStyle()
-                Section("Apps & AI") {
-                    link("AI models", "Load and unload models", "sparkles", ModelsScreen())
-                    link("Cleanup", "Remove stopped pods", "trash", CleanupScreen())
-                    link("Homelab", "Uptime checks, Wake-on-LAN", "house", HomelabScreen())
-                    link("Plugins", "Turn dashboard features on or off", "puzzlepiece.extension", PluginsScreen())
+                if canView {
+                    Section("Machines") {
+                        link("Updates", "OS packages on every node", "arrow.down.circle", UpdatesScreen())
+                        link("Hardware", "Model, temperatures, fans", "cpu", HardwareScreen())
+                        link("Memory", "What's using RAM, free it", "memorychip", MemoryScreen())
+                        link("Storage", "Disk use and what fills it", "internaldrive", StorageScreen())
+                        link("Connections", "LAN and Tailscale routes", "point.3.connected.trianglepath.dotted", ConnectionsScreen())
+                    }
+                    .rowStyle()
                 }
-                .rowStyle()
-                Section("History") {
-                    link("Activity", "Events and the audit log", "clock.arrow.circlepath", ActivityScreen())
+                if model.may("list") || canView || password {
+                    Section("Apps & AI") {
+                        if model.may("list") { link("AI models", model.may("load") ? "Load and unload models" : "What's loaded", "sparkles", ModelsScreen()) }
+                        if canView {
+                            link("Cleanup", "Remove stopped pods", "trash", CleanupScreen())
+                            link("Homelab", "Uptime checks, Wake-on-LAN", "house", HomelabScreen())
+                        }
+                        if password { link("Plugins", "Turn dashboard features on or off", "puzzlepiece.extension", PluginsScreen()) }
+                    }
+                    .rowStyle()
                 }
-                .rowStyle()
+                if model.may("logs") {
+                    Section("History") {
+                        link("Activity", "Events and the audit log", "clock.arrow.circlepath", ActivityScreen())
+                    }
+                    .rowStyle()
+                }
             }
             .listStyle(.insetGrouped)
             .screen()
             .navigationTitle("More")
+            .toolbar {
+                if !canView {   // Overview (where the gear usually is) is hidden for this key
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { settings = true } label: { Image(systemName: "gearshape") }
+                            .accessibilityLabel("Settings")
+                    }
+                }
+            }
+            .sheet(isPresented: $settings) { SettingsView() }
         }
         .environmentObject(actions)
         .actionHost(actions)
         .onAppear { actions.api = model.api }
+    }
+
+    private func ends(_ key: NodeyardAPI.KeyAccess) -> String {
+        guard let t = key.expires, t > 0 else { return "" }
+        return "It stops working after \(Date(timeIntervalSince1970: TimeInterval(t)).formatted(date: .abbreviated, time: .omitted)). "
     }
 
     private func link<D: View>(_ title: String, _ detail: String, _ symbol: String, _ dest: D) -> some View {
@@ -92,13 +130,29 @@ struct ServerScreen: View {
     struct Check: Decodable, Identifiable { var id: String; var category: String?; var title: String?; var status: String?; var detail: String?; var fix: String? }
 
     var body: some View {
-        ManageList(title: "Dashboard & cluster", problem: settings.problem, loading: settings.value == nil && settings.loading, refresh: load) {
+        ManageList(title: "Dashboard & cluster", problem: model.keyAccess == nil ? settings.problem : version.problem,
+                   loading: model.keyAccess == nil ? settings.value == nil && settings.loading : version.value == nil && version.loading, refresh: load) {
             Section("Dashboard") {
                 Fact("Address", model.server?.absoluteString)
                 Fact("Build", version.value?.build)
-                Fact("Listens on", settings.value.map { "\($0.listen ?? "?") · port \($0.port.map(String.init) ?? "?")" })
-                Fact("Signed-in sessions", settings.value?.sessions.map(String.init))
+                if model.keyAccess == nil {
+                    Fact("Listens on", settings.value.map { "\($0.listen ?? "?") · port \($0.port.map(String.init) ?? "?")" })
+                    Fact("Signed-in sessions", settings.value?.sessions.map(String.init))
+                }
                 if version.value?.update_pending == true { Label("A new version is waiting for a restart", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(.orange) }
+                if model.may("manage") { dashboardActions }
+            }
+            .rowStyle()
+
+            if model.may("terminal") { clusterJobs }
+            if model.may("view") { doctorSection }
+
+            if model.keyAccess == nil, settings.value?.auth == true { signInSection }
+        }
+        .task { if version.value == nil { await load() } }
+    }
+
+    @ViewBuilder private var dashboardActions: some View {
                 Button { actions.quick("/api/refresh-all", ok: "Refreshing everything") } label: {
                     Label("Refresh all data", systemImage: "arrow.clockwise")
                 }
@@ -111,9 +165,9 @@ struct ServerScreen: View {
                     actions.ask("Restart the dashboard", ["The dashboard stops and starts again. The app reconnects by itself."],
                                 path: "/api/dashboard/restart", body: [:], button: "Restart", destructive: true)
                 } label: { Label("Restart the dashboard", systemImage: "power") }
-            }
-            .rowStyle()
+    }
 
+    private var clusterJobs: some View {
             Section("Cluster") {
                 Button { actions.job("Reconnect missing nodes", ["Finds nodes that dropped off and links them back, without a reboot."], ["action": "relink"]) } label: {
                     Label("Reconnect missing nodes", systemImage: "link")
@@ -136,7 +190,9 @@ struct ServerScreen: View {
                 }
             }
             .rowStyle()
+    }
 
+    private var doctorSection: some View {
             Section {
                 ForEach(doctor.value?.doctor?.checks ?? []) { c in
                     HStack(alignment: .top, spacing: 10) {
@@ -168,8 +224,9 @@ struct ServerScreen: View {
                 if doctor.loading { Text("Checking…") }
             }
             .rowStyle()
+    }
 
-            if settings.value?.auth == true {
+    private var signInSection: some View {
                 Section {
                     SecureField("New password", text: $newPassword).textContentType(.newPassword)
                     SecureField("Again", text: $again).textContentType(.newPassword)
@@ -187,15 +244,13 @@ struct ServerScreen: View {
                     } label: { Label("Sign out everywhere", systemImage: "person.crop.circle.badge.xmark") }
                 } header: { Text("Sign-in") } footer: { Text("This phone keeps the new password in its Keychain.") }
                 .rowStyle()
-            }
-        }
-        .task { if settings.value == nil { await load() } }
     }
 
     private func load() async {
-        async let a: Void = settings.load(model.api)
+        let key = model.keyAccess != nil
+        async let a: Void = key ? () : settings.load(model.api)     // the dashboard's settings need the password
         async let b: Void = version.load(model.api)
-        async let c: Void = doctor.load(model.api)
+        async let c: Void = model.may("view") ? doctor.load(model.api) : ()
         _ = await (a, b, c)
     }
 }

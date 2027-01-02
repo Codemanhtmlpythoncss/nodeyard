@@ -17,6 +17,8 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Added
 
+- **Sign in to the iPhone app with an API key.** The app takes the server address and a named key (`ny_...`) instead of the password. The key's new *iPhone app* permissions (sign in, overview, logs, music, actions, terminal) decide which tabs and screens show and which dashboard routes answer; settings, passwords, plugins and the key list never do. A key that is turned off or past its end date is signed out at once.
+- **More API key controls.** A key without *Load models* can't start a model by chatting with it (`409 model_not_loaded`). Keys can have an end date and a longest reply (a cap on `max_tokens`).
 - **A slider for the context length.** Loading a split model now has a slider from 0 to the most the machines' memory can hold. It shows how much RAM would be left free on each machine while you move it and the least to leave free, and it already takes off the RAM in use now and the model itself. (A split model that is running counts as free: it unloads first.)
 - **Find out why the model times out.** `sudo nodeyard ai split diagnose` (`--quick`, `--json`) checks every step between the server and the model, says which one fails, why and what to do, and shows the model's last log lines. The dashboard has the same check: **Check connection** on the split model's card, and **Find out why** under a chat error or a failed keep-warm ping. Those errors and the log now say the reason too, not only "timed out".
 - **Tailscale as a fallback for the LAN.** While a node's LAN address doesn't answer but its Tailscale address does, its cluster traffic goes through Tailscale, so it stays Ready and can run models; it goes back when the LAN works again:
@@ -133,6 +135,7 @@ each minor release completes one phase of the [roadmap](docs/STATUS.md).
 
 ### Fixed
 
+- **Hybrid models get their real context size.** Models like Qwen3-Next keep a KV cache in only every 4th layer; the context planner counted all of them, so it thought a long context needed 4x the memory it does and moved model layers off the graphics card. It now counts only the layers that have a cache, so more of the model stays on the card.
 - **Models no longer time out over the Tailscale fallback.** While a node's cluster traffic goes through Tailscale, the network card's checksum offload gave the pod network's packets a wrong checksum: ping worked, but every connection to the model was thrown away. nodeyard now turns that offload off on both machines while the fallback is in use, and back on after it.
 - **Controls that didn't reach the server.** Every address, field and job name the pages use is now checked against the server by a test. Found and fixed on the way:
   - **Tune every machine "just until the next restart"** was kept for good, because the choice was sent where the server didn't read it;
