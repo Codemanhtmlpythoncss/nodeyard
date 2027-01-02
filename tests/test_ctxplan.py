@@ -136,6 +136,65 @@ class ParseTests(unittest.TestCase):
             ctxplan.gguf_params(b"GGUF" + struct.pack("<I", 3) + b"\xff" * 200)
 
 
+def _qwen3next(extra=()):
+    return make_gguf([
+        _kv_string("general.architecture", "qwen3next"),
+        _kv_u32("qwen3next.block_count", 48),
+        _kv_u32("qwen3next.context_length", 262144),
+        _kv_u32("qwen3next.embedding_length", 2048),
+        _kv_u32("qwen3next.attention.head_count", 16),
+        _kv_u32("qwen3next.attention.head_count_kv", 2),
+        _kv_u32("qwen3next.expert_count", 512),
+        _kv_u32("qwen3next.attention.key_length", 256),
+        _kv_u32("qwen3next.attention.value_length", 256),
+        _kv_u32("qwen3next.ssm.state_size", 128),
+        *extra,
+    ])
+
+
+class HybridKvTests(unittest.TestCase):
+    """Hybrid attention/recurrent models: only the attention layers keep KV."""
+
+    def test_qwen3next_counts_one_attention_layer_in_four(self):
+        p = ctxplan.gguf_params(_qwen3next())
+        self.assertEqual((p["n_layer"], p["n_layer_kv"]), (48, 12))
+        # 12 layers * 2 heads * (256 + 256) * 2 bytes = 24 KiB a token: 6 GiB at 262k, not 24 GiB.
+        self.assertEqual(ctxplan.kv_bytes_per_token(p, "f16"), 24576)
+        self.assertEqual(ctxplan.kv_bytes_per_token(p, "f16") * 262144 // 2**20, 6144)
+
+    def test_interval_key_in_file_wins(self):
+        p = ctxplan.gguf_params(_qwen3next([_kv_u32("qwen3next.full_attention_interval", 3)]))
+        self.assertEqual(p["n_layer_kv"], 16)
+
+    def test_per_layer_kv_heads_count_only_attention_layers(self):
+        g = make_gguf([
+            _kv_string("general.architecture", "lfm2"),
+            _kv_u32("lfm2.block_count", 6),
+            _kv_u32("lfm2.attention.head_count", 16),
+            _kv_u32_array("lfm2.attention.head_count_kv", [0, 0, 8, 0, 0, 8]),
+            _kv_u32("lfm2.embedding_length", 2048),
+        ])
+        p = ctxplan.gguf_params(g)
+        self.assertEqual((p["n_layer_kv"], p["n_head_kv"], p["key_length"]), (2, 8, 128))
+        self.assertEqual(ctxplan.kv_bytes_per_token(p, "f16"), 2 * 8 * 256 * 2)
+
+    def test_plain_model_and_old_params_use_every_layer(self):
+        p = ctxplan.gguf_params(LLAMA)
+        self.assertEqual(p["n_layer_kv"], 32)
+        old = {k: v for k, v in p.items() if k != "n_layer_kv"}   # a params dict from before this key
+        self.assertEqual(ctxplan.kv_bytes_per_token(old, "f16"), ctxplan.kv_bytes_per_token(p, "f16"))
+
+    def test_qwen3next_name_without_ssm_keys_is_not_guessed(self):
+        g = make_gguf([
+            _kv_string("general.architecture", "qwen3next"),
+            _kv_u32("qwen3next.block_count", 48),
+            _kv_u32("qwen3next.attention.head_count", 16),
+            _kv_u32("qwen3next.attention.head_count_kv", 2),
+            _kv_u32("qwen3next.attention.key_length", 256),
+        ])
+        self.assertEqual(ctxplan.gguf_params(g)["n_layer_kv"], 48)
+
+
 class KvMathTests(unittest.TestCase):
     def test_bytes_per_token_f16(self):
         p = ctxplan.gguf_params(LLAMA)

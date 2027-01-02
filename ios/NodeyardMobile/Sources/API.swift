@@ -9,7 +9,8 @@ struct APIError: LocalizedError {
 }
 
 /// Talks to the nodeyard dashboard's JSON API the same way its web page does: a sign-in cookie plus the
-/// X-Nodeyard header the server asks every write to carry.
+/// X-Nodeyard header the server asks every write to carry. Or, signed in with an API key from the dashboard
+/// (Settings > API keys), that key in an Authorization header: no password, and only what the key allows.
 final class NodeyardAPI: @unchecked Sendable {
     let base: URL
     private let session: URLSession
@@ -17,13 +18,15 @@ final class NodeyardAPI: @unchecked Sendable {
     private let lock = NSLock()
     private var cookie: String                       // "nodeyard_session=…; nodeyard_remember=…"
     private var password: String?
+    private var apiKey: String?                      // "ny_…": signed in with a key instead of the password
     private var relogin: Task<Void, Error>?
-    var onSignedOut: (@Sendable () -> Void)?
+    var onSignedOut: (@Sendable (String?) -> Void)?
 
-    init(base: URL, cookie: String = "", password: String? = nil) {
+    init(base: URL, cookie: String = "", password: String? = nil, apiKey: String? = nil) {
         self.base = base
         self.cookie = cookie
         self.password = password
+        self.apiKey = apiKey?.isEmpty == false ? apiKey : nil
         let config = URLSessionConfiguration.default
         config.httpShouldSetCookies = false          // cookies are sent by hand: the server's are SameSite=Strict
         config.httpCookieAcceptPolicy = .never
@@ -40,6 +43,15 @@ final class NodeyardAPI: @unchecked Sendable {
 
     var cookieHeader: String { lock.withLock { cookie } }
     var savedPassword: String? { lock.withLock { password } }
+    var usesKey: Bool { lock.withLock { apiKey != nil } }
+
+    /// What proves who we are: the key, or the sign-in cookie. Also for images and music, which load outside request().
+    var authHeaders: [String: String] {
+        lock.withLock {
+            if let apiKey { return ["Authorization": "Bearer " + apiKey] }
+            return cookie.isEmpty ? [:] : ["Cookie": cookie]
+        }
+    }
 
     // MARK: - Requests
 
@@ -55,8 +67,7 @@ final class NodeyardAPI: @unchecked Sendable {
         req.setValue("1", forHTTPHeaderField: "X-Nodeyard")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("NodeyardMobile/1.0", forHTTPHeaderField: "User-Agent")
-        let c = cookieHeader
-        if !c.isEmpty { req.setValue(c, forHTTPHeaderField: "Cookie") }
+        for (name, value) in authHeaders { req.setValue(value, forHTTPHeaderField: name) }
         if let body {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -69,7 +80,11 @@ final class NodeyardAPI: @unchecked Sendable {
     func send(_ path: String, query: [String: String] = [:], body: Any? = nil) async throws -> Data {
         let (data, http) = try await raw(request(path, query: query, body: body))
         if http.statusCode == 401, path != "/api/login" {
-            try await signInAgain()
+            // With a key, only the sign-in check's own 401 means "signed out" (not, say, a terminal asking for a password).
+            if usesKey, ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["auth"] as? Bool != true {
+                try Self.check(data, http)
+            }
+            try await signInAgain(Self.message(data))
             let (again, http2) = try await raw(request(path, query: query, body: body))
             try Self.check(again, http2)
             return again
@@ -105,10 +120,14 @@ final class NodeyardAPI: @unchecked Sendable {
 
     static func check(_ data: Data, _ http: HTTPURLResponse) throws {
         guard (200..<300).contains(http.statusCode) else {
-            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let msg = (json?["error"] as? String) ?? (json?["error"] as? [String: Any])?["message"] as? String
-            throw APIError(message: msg ?? "The dashboard answered \(http.statusCode).", status: http.statusCode)
+            throw APIError(message: message(data) ?? "The dashboard answered \(http.statusCode).", status: http.statusCode)
         }
+    }
+
+    /// The error the dashboard put in its answer, if any.
+    static func message(_ data: Data) -> String? {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (json?["error"] as? String) ?? (json?["error"] as? [String: Any])?["message"] as? String
     }
 
     static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
@@ -148,7 +167,7 @@ final class NodeyardAPI: @unchecked Sendable {
                     var (bytes, response) = try await streaming.bytes(for: req)
                     var http = response as? HTTPURLResponse
                     if http?.statusCode == 401 {
-                        try await signInAgain()
+                        try await signInAgain(nil)
                         req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
                         (bytes, response) = try await streaming.bytes(for: req)
                         http = response as? HTTPURLResponse
@@ -183,7 +202,7 @@ final class NodeyardAPI: @unchecked Sendable {
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         var (bytes, response) = try await streaming.bytes(for: req)
         if (response as? HTTPURLResponse)?.statusCode == 401 {
-            try await signInAgain()
+            try await signInAgain(nil)
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             (bytes, response) = try await streaming.bytes(for: req)
         }
@@ -198,12 +217,37 @@ final class NodeyardAPI: @unchecked Sendable {
 
     // MARK: - Signing in
 
-    struct AuthState: Decodable { let enabled: Bool; let authenticated: Bool }
+    struct AuthState: Decodable { let enabled: Bool; let authenticated: Bool; var key: KeyAccess? }
+
+    /// What an API key may do in the app (the dashboard's Settings > API keys), from /api/auth.
+    struct KeyAccess: Codable, Equatable {
+        var name: String?
+        var expires: Int?
+        var perms: [String: Bool]?
+        func may(_ perm: String) -> Bool { perms?[perm] ?? false }
+    }
 
     func authState() async throws -> AuthState {
         let (data, http) = try await raw(request("/api/auth"))
         try Self.check(data, http)
         return try Self.decode(AuthState.self, data)
+    }
+
+    /// Signs in with an API key instead of the password. Throws (and forgets the key) if the dashboard refuses it.
+    @discardableResult
+    func signIn(apiKey key: String) async throws -> AuthState {
+        lock.withLock { apiKey = key; cookie = ""; password = nil }
+        do {
+            let state = try await authState()
+            guard state.authenticated else { throw APIError(message: "The dashboard didn't accept that key.", status: 401) }
+            Keychain.save(key, for: Keychain.apiKey(base))
+            Keychain.delete(Keychain.password(base))
+            Keychain.delete(Keychain.cookie(base))
+            return state
+        } catch {
+            lock.withLock { apiKey = nil }
+            throw error
+        }
     }
 
     func signIn(password: String) async throws {
@@ -221,12 +265,18 @@ final class NodeyardAPI: @unchecked Sendable {
 
     func signOut() async {
         _ = try? await raw(request("/api/logout", body: [:]))
-        lock.withLock { cookie = ""; password = nil }
+        lock.withLock { cookie = ""; password = nil; apiKey = nil }
         Keychain.delete(Keychain.password(base))
         Keychain.delete(Keychain.cookie(base))
+        Keychain.delete(Keychain.apiKey(base))
     }
 
-    private func signInAgain() async throws {
+    /// why: the dashboard's reason for the 401, shown on the sign-in screen when signing in again can't work.
+    private func signInAgain(_ why: String?) async throws {
+        if usesKey {   // a refused key stays refused (turned off, deleted, past its end date): back to sign-in
+            onSignedOut?(why)
+            throw APIError(message: why ?? APIError.signedOut.message, status: 401)
+        }
         let task: Task<Void, Error> = lock.withLock {
             if let relogin { return relogin }
             let pw = password
@@ -238,7 +288,7 @@ final class NodeyardAPI: @unchecked Sendable {
             return t
         }
         defer { lock.withLock { relogin = nil } }
-        do { try await task.value } catch { onSignedOut?(); throw error }
+        do { try await task.value } catch { onSignedOut?(nil); throw error }
     }
 
     /// Keeps the sign-in cookies the server sets.
@@ -259,10 +309,11 @@ final class NodeyardAPI: @unchecked Sendable {
     }
 }
 
-/// The dashboard password and sign-in cookie live in the Keychain, never in plain settings.
+/// The dashboard password, sign-in cookie and API key live in the Keychain, never in plain settings.
 enum Keychain {
     static func password(_ base: URL) -> String { "password:" + base.absoluteString }
     static func cookie(_ base: URL) -> String { "cookie:" + base.absoluteString }
+    static func apiKey(_ base: URL) -> String { "apikey:" + base.absoluteString }
 
     private static func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.nodeyard.mobile", kSecAttrAccount as String: account]

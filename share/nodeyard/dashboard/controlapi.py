@@ -103,8 +103,9 @@ class KeyGate:
     def _named(h, store, entry):
         """A named key (Settings > API keys): only the calls and models it was given, within its limits."""
         perm = apikeys.route_perm(h.command, h.path)
-        if entry.get("disabled"):
-            h._json({"ok": False, "error": "This API key is turned off. Turn it on again in the dashboard (Settings > API keys)."}, 403)
+        why = store.blocked(entry)
+        if why:
+            h._json({"ok": False, "error": why}, 403)
             return False
         if perm is None:
             h._json({"ok": False, "error": "API keys made under Settings > API keys can't use %s. Use the shared server key for it." % h.path.split("?", 1)[0]}, 403)
@@ -244,15 +245,38 @@ def resolve_model_id(backend, requested):
     return wanted
 
 
-def prepare_chat_target(backend, target, body, rows, default_ctx=None, used=None):
+NO_LOAD = ("%s isn't loaded, and this API key may not load models. Ask the dashboard's owner to load it, "
+           "or to give the key the \"Load and unload\" permission (Settings > API keys).")
+
+
+def ollama_needs_load(backend, target):
+    """Why a chat to this Ollama model would have to load it first (Ollama loads on request), or ""."""
+    name = apikeys._ollama_model(target) or str(target).split(":", 1)[-1]
+    try:
+        rows, _ = describe(backend)
+    except Exception:  # noqa: BLE001 -- can't tell: let Ollama answer (it refuses unknown models itself)
+        return ""
+    row = next((r for r in rows if r.get("kind") == "ollama" and r.get("name") == name), None)
+    if row is None or row.get("loaded"):
+        return ""
+    return NO_LOAD % name
+
+
+def prepare_chat_target(backend, target, body, rows, default_ctx=None, used=None, may_load=True):
     """Start an unloaded split target, or switch a downloaded split file into service.
 
     Ollama targets are returned unchanged: Ollama loads an installed model when its
     OpenAI chat endpoint receives the request.
     default_ctx: the context a switch asks for when the request names none ("max" when Settings say
     Max for RAM), before the old model's. used: a dict that gets the switch's "ctx" and "file".
+    may_load False (an API key without "load"): refuse instead of starting a load or switch.
     """
     sp = split_state(backend) or {}
+
+    def run(job, params):
+        if not may_load:
+            raise aiapi.AIError(NO_LOAD % (params.get("file") or sp.get("model") or "That model"), 409)
+        return backend.run(job, params)
     if target == "split":
         if not sp:
             raise aiapi.AIError("No split model is deployed.", 404)
@@ -265,8 +289,8 @@ def prepare_chat_target(backend, target, body, rows, default_ctx=None, used=None
             if not file:
                 raise aiapi.AIError("The split model needs reloading, but its file name is unknown.", 503)
             params = {"local": True, "file": file, "ctx": sp.get("ctx") or 8192, "keep_old": True}
-            return "split", backend.run("switch", params)
-        return "split", backend.run("split-load", {})
+            return "split", run("switch", params)
+        return "split", run("split-load", {})
 
     if target.startswith("split:"):
         row = next((item for item in rows if item.get("id") == target and item.get("kind") == "split"), None)
@@ -279,14 +303,14 @@ def prepare_chat_target(backend, target, body, rows, default_ctx=None, used=None
             if sp.get("loaded") and not sp.get("stale"):
                 return "split", ""  # an in-progress load already owns the model slot
             if not sp.get("stale"):
-                return "split", backend.run("split-load", {})
+                return "split", run("split-load", {})
         if sp and sp.get("ready") and not sp.get("stale") and model_answering(backend):
             # Switching now would cut off another chat mid-answer (Hermes side tasks used to do this).
             raise aiapi.AIError("%s %s is still answering another chat). Wait for it to finish." % (ANSWERING, sp.get("model") or "the loaded model"), 409)
         ctx = body.get("ctx") or body.get("context_length") or default_ctx or (sp.get("ctx") if sp else None) or 8192
         if used is not None:
             used.update(ctx=ctx, file=file)
-        return "split", backend.run("switch", {"local": True, "file": file, "ctx": ctx, "keep_old": True})
+        return "split", run("switch", {"local": True, "file": file, "ctx": ctx, "keep_old": True})
     return target, ""
 
 
@@ -1023,6 +1047,9 @@ def register(ctx, args):
                 raise ValueError("The token limit must be a whole number.")
             if max_tokens < 0 or max_tokens > 65536:
                 raise ValueError("The token limit must be between 1 and 65536, or zero for no limit.")
+            cap = apikeys.Store.reply_cap(h.v1_key) if getattr(h, "v1_key", None) is not None else 0
+            if cap and (not max_tokens or max_tokens > cap):
+                max_tokens = cap   # Settings > API keys > Longest reply
             options = {}
             for key, low, high in (("top_p", 0.0, 1.0), ("presence_penalty", -2.0, 2.0), ("frequency_penalty", -2.0, 2.0)):
                 if key in body:
@@ -1126,16 +1153,22 @@ def register(ctx, args):
         start_later = None
         switched = {}   # the switch prepare_chat_target started, if it did: its "ctx" and "file"
         refit = None    # fits the request after the load when its context isn't known before it
+        may_load = getattr(h, "v1_key", None) is None or apikeys.Store.may(h.v1_key, "load")
+        if not may_load and target.startswith("ollama:"):
+            why = ollama_needs_load(backend, target)
+            if why:
+                return openai_error(h, why, 409, "model_not_loaded")
         if target == "split" or target.startswith("split:"):
             try:
                 rows, _ = describe(backend)
                 asked = target
                 try:
-                    target, load_job = prepare_chat_target(backend, asked, body, rows, default_ctx=max_default(), used=switched)
+                    target, load_job = prepare_chat_target(backend, asked, body, rows, default_ctx=max_default(), used=switched,
+                                                           may_load=may_load)
                     split = split_state(backend) or {}
                     wait_for_split = not (split.get("ready") and not split.get("stale"))
                 except aiapi.AIError as e:
-                    if not is_busy(e):
+                    if not is_busy(e) or not may_load:   # a key that may not load models can't queue a load either
                         raise
                     # Another load/switch owns the model right now: queue behind it instead of failing.
                     target, wait_for_split = "split", True

@@ -50,6 +50,26 @@ The gateway is separate from the direct model endpoint on port 31435. Both
 use the same model backends, but the gateway provides the shared key and the
 OpenAI model catalog.
 
+### Named API keys
+
+Settings > **API keys** makes keys (`ny_...`) for one person or program, each with its own
+permissions and limits. Only the key's hash is kept on the server.
+
+- **Permissions** pick what the key may do on `/api/v1`: chat, list models, load and unload
+  models, and so on. A key without **Load models** can only chat with a model that is already
+  loaded: a chat for an unloaded model (or one that would switch the split model) is refused
+  with `409 model_not_loaded` instead of loading it.
+- **Limits**: requests a minute and a day, tokens a day, and **Longest reply** (tokens), which
+  caps `max_tokens` on every chat.
+- **Ends on**: a date after which the key stops working (empty = never). Turning a key off
+  or the end date passing signs its app sessions out at once.
+- **iPhone app** permissions let the key sign in to the iPhone app with only the server
+  address and the key, no dashboard password. *Sign in to the app* is needed first; then
+  *overview*, *logs*, *music*, *actions* (refresh, update, restart, cleanup, homelab) and
+  *terminal* (terminals, commands and cluster jobs, without the password) each open one part.
+  Chat in the app uses the key's chat permissions above. Settings, passwords, plugins and the
+  API key list are never reachable with a key.
+
 ## One machine
 
 ```bash
